@@ -287,9 +287,17 @@
         <div class="text-xs font-bold text-cyan-300">Agent Chat</div>
         <div id="agent-chat-target" class="text-[9px] text-slate-400">Select an agent or follow one</div>
       </div>
-      <button id="btn-toggle-agent-chat" class="rounded-lg px-2 py-1 text-xs text-slate-300 hover:bg-slate-700/70">−</button>
+      <div class="flex items-center gap-1">
+        <button id="btn-chat-voice" title="Toggle voice replies" class="rounded-lg px-2 py-1 text-[10px] text-slate-300 hover:bg-slate-700/70">Voice: On</button>
+        <span id="agent-chat-unread" class="hidden rounded-full bg-cyan-400 px-1.5 py-0.5 text-[9px] font-bold text-slate-950">0</span>
+        <button id="btn-toggle-agent-chat" class="rounded-lg px-2 py-1 text-xs text-slate-300 hover:bg-slate-700/70">−</button>
+      </div>
     </div>
     <div id="agent-chat-messages" class="h-32 overflow-y-auto p-2 text-[10px] leading-relaxed"></div>
+    <div class="flex justify-between px-2 pb-1 text-[9px]">
+      <button id="btn-export-agent-chat" class="text-cyan-300 hover:text-cyan-200">Export Chat</button>
+      <button id="btn-clear-agent-chat" class="text-slate-400 hover:text-rose-300">Clear</button>
+    </div>
     <form id="agent-chat-form" class="flex gap-1.5 border-t border-slate-700/70 p-2">
       <select id="agent-chat-mode" class="rounded-lg border border-slate-700 bg-slate-900 px-1.5 py-1.5 text-[10px] text-cyan-300 outline-none">
         <option value="single">1 Agent</option>

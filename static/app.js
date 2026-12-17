@@ -2636,6 +2636,8 @@
       const agentChatMessages = document.getElementById('agent-chat-messages');
       const agentChatInput = document.getElementById('agent-chat-input');
       const agentChatTarget = document.getElementById('agent-chat-target');
+      let agentChatUnread = 0;
+      let agentChatVoiceEnabled = true;
 
       function applyChatCommand(agent, text) {
         const lower = text.trim().toLowerCase();
@@ -2732,6 +2734,33 @@
         return state.agents[0] || null;
       }
 
+      document.getElementById('btn-chat-voice')?.addEventListener('click', (event) => {
+        agentChatVoiceEnabled = !agentChatVoiceEnabled;
+        if (!agentChatVoiceEnabled && 'speechSynthesis' in window) speechSynthesis.cancel();
+        event.target.textContent = agentChatVoiceEnabled ? 'Voice: On' : 'Voice: Off';
+      });
+
+      document.getElementById('btn-export-agent-chat')?.addEventListener('click', () => {
+        const agent = getChatAgent();
+        const history = agent?.chatHistory || [];
+        const lines = history.map(entry => `[${new Date(entry.at || Date.now()).toISOString()}] ${entry.role === 'user' ? 'You' : agent.name}: ${entry.text}`);
+        const blob = new Blob([lines.join('\n')], { type: 'text/plain' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = `${agent?.name || 'agent'}-chat.txt`;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      });
+
+      document.getElementById('btn-clear-agent-chat')?.addEventListener('click', () => {
+        const agent = getChatAgent();
+        if (agent) agent.chatHistory = [];
+        if (agentChatMessages) agentChatMessages.innerHTML = '';
+        agentChatUnread = 0;
+        document.getElementById('agent-chat-unread')?.classList.add('hidden');
+      });
+
       document.getElementById('agent-chat-mic')?.addEventListener('click', () => {
         const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
         if (!SpeechRecognition) {
@@ -2807,7 +2836,15 @@
 
           const neuralReply = data.reply || localReply;
           appendAgentChat('agent', neuralReply);
-          if ('speechSynthesis' in window) {
+          const unreadBadge = document.getElementById('agent-chat-unread');
+          if (document.getElementById('agent-chat-messages')?.classList.contains('hidden')) {
+            agentChatUnread++;
+            if (unreadBadge) {
+              unreadBadge.textContent = String(agentChatUnread);
+              unreadBadge.classList.remove('hidden');
+            }
+          }
+          if (agentChatVoiceEnabled && 'speechSynthesis' in window) {
             speechSynthesis.cancel();
             const utterance = new SpeechSynthesisUtterance(neuralReply);
             utterance.rate = 1;
@@ -2827,7 +2864,7 @@
               ? 'I am near water and will use a bridge if needed.'
               : `I am ${agent.mind.emotion || 'curious'} and following ${agent.mind.goal || 'EXPLORE'}; I heard: "${text}"`;
           appendAgentChat('agent', fallbackReply);
-          if ('speechSynthesis' in window) {
+          if (agentChatVoiceEnabled && 'speechSynthesis' in window) {
             speechSynthesis.cancel();
             speechSynthesis.speak(new SpeechSynthesisUtterance(fallbackReply));
           }
@@ -2843,6 +2880,10 @@
         const collapsed = messages?.classList.toggle('hidden');
         form?.classList.toggle('hidden', Boolean(collapsed));
         event.target.textContent = collapsed ? '+' : '−';
+        if (!collapsed) {
+          agentChatUnread = 0;
+          document.getElementById('agent-chat-unread')?.classList.add('hidden');
+        }
       });
 
       document.getElementById('btn-toggle-sim').addEventListener('click', (e) => {
