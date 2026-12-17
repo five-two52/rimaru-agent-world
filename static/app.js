@@ -37,7 +37,18 @@
         0xf472b6, 0xfb7185, 0x60a5fa, 0x2dd4bf
       ];
 
+      function createRoomId() {
+        const urlRoom = new URLSearchParams(window.location.search).get('room');
+        if (urlRoom && /^[a-zA-Z0-9_-]{3,40}$/.test(urlRoom)) return urlRoom;
+        const randomRoom = 'world-' + Math.random().toString(36).slice(2, 8);
+        const url = new URL(window.location.href);
+        url.searchParams.set('room', randomRoom);
+        window.history.replaceState({}, '', url);
+        return randomRoom;
+      }
+
       const state = {
+        roomId: createRoomId(),
         running: true,
         simSpeed: 1,
         soundEnabled: false,
@@ -2989,6 +3000,16 @@
         updateCamBanner(null);
       });
 
+      document.getElementById('btn-share-room')?.addEventListener('click', async () => {
+        const roomUrl = window.location.href;
+        try {
+          await navigator.clipboard.writeText(roomUrl);
+          showToast(`Room ${state.roomId} link copied`);
+        } catch (_) {
+          showToast(`Room ID: ${state.roomId}`);
+        }
+      });
+
       document.getElementById('btn-toggle-panel').addEventListener('click', () => {
         state.panelOpen = !state.panelOpen;
         sidePanel.style.transform = state.panelOpen ? 'translateX(0)' : 'translateX(110%)';
@@ -3098,6 +3119,7 @@
           version: 1,
           savedAt: new Date().toISOString(),
           world: {
+            roomId: state.roomId,
             worldRadius: state.worldRadius,
             maxRadius: state.maxRadius,
             expansionRate: state.expansionRate,
@@ -3152,10 +3174,10 @@
       async function persistWorldSave(showConfirmation = false) {
         const payload = buildWorldSavePayload();
         try {
-          localStorage.setItem('rimaru_3d_world_save', JSON.stringify(payload));
+          localStorage.setItem(`rimaru_3d_world_save:${state.roomId}`, JSON.stringify(payload));
         } catch (_) {}
         try {
-          await fetch('/api/save?saveId=auto', {
+          await fetch(`/api/save?saveId=${encodeURIComponent(state.roomId)}-auto`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ ...payload, saveId: 'auto' }),
@@ -3170,8 +3192,8 @@
       document.getElementById('btn-save-local').addEventListener('click', () => {
         try {
           const payload = buildWorldSavePayload();
-          localStorage.setItem('rimaru_3d_world_save', JSON.stringify(payload));
-          fetch('/api/save', {
+          localStorage.setItem(`rimaru_3d_world_save:${state.roomId}`, JSON.stringify(payload));
+          fetch(`/api/save?saveId=${encodeURIComponent(state.roomId)}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
@@ -3196,10 +3218,10 @@
       window.addEventListener('beforeunload', () => {
         const payload = buildWorldSavePayload();
         try {
-          localStorage.setItem('rimaru_3d_world_save', JSON.stringify(payload));
+          localStorage.setItem(`rimaru_3d_world_save:${state.roomId}`, JSON.stringify(payload));
         } catch (_) {}
         try {
-          navigator.sendBeacon('/api/save?saveId=auto', new Blob([JSON.stringify({ ...payload, saveId: 'auto' })], { type: 'application/json' }));
+          navigator.sendBeacon(`/api/save?saveId=${encodeURIComponent(state.roomId)}-auto`, new Blob([JSON.stringify({ ...payload, saveId: `${state.roomId}-auto` })], { type: 'application/json' }));
         } catch (_) {}
       });
       document.addEventListener('visibilitychange', () => {
@@ -3210,10 +3232,10 @@
         try {
           let raw = null;
           try {
-            const serverResponse = await fetch('/api/save');
+            const serverResponse = await fetch(`/api/save?saveId=${encodeURIComponent(state.roomId)}-auto`);
             if (serverResponse.ok) raw = JSON.stringify(await serverResponse.json());
           } catch (_) {}
-          raw = raw || localStorage.getItem('rimaru_3d_world_save');
+          raw = raw || localStorage.getItem(`rimaru_3d_world_save:${state.roomId}`);
           if (!raw) {
             showToast('No saved world found in this browser');
             return;
@@ -3552,13 +3574,13 @@
       async function tryAutoRestoreOnStartup() {
         let payload = null;
         try {
-          const response = await fetch('/api/save?saveId=auto', { cache: 'no-store' });
+          const response = await fetch(`/api/save?saveId=${encodeURIComponent(state.roomId)}-auto`, { cache: 'no-store' });
           if (response.ok) payload = await response.json();
         } catch (_) {}
 
         if (!payload) {
           try {
-            const raw = localStorage.getItem('rimaru_3d_world_save');
+            const raw = localStorage.getItem(`rimaru_3d_world_save:${state.roomId}`);
             if (raw) payload = JSON.parse(raw);
           } catch (_) {}
         }
