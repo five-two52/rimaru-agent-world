@@ -47,8 +47,13 @@ def api_models():
         return jsonify({"error": "Provider must be groq or coarena"}), 400
     try:
         return jsonify({"provider": provider, "models": list_models(provider)})
-    except Exception as exc:
-        return jsonify({"provider": provider, "error": str(exc)}), 503
+    except Exception:
+        # Model discovery is optional; the configured/default model can still be used.
+        return jsonify({
+            "provider": provider,
+            "models": [],
+            "warning": "Model catalog unavailable; using the configured provider default",
+        })
 
 
 @app.post("/api/provider")

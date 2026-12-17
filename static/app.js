@@ -2788,7 +2788,9 @@
           }
           llmProviderState.provider = provider;
           llmProviderState.circuitOpenUntil = 0;
-          status.textContent = `${provider} ready — ${data.models.length} models found`;
+          status.textContent = data.warning
+            ? `${provider} catalog unavailable — using provider default`
+            : `${provider} ready — ${data.models.length} models found`;
           refreshCoarenaStatus();
         } catch (error) {
           llmProviderState.circuitOpenUntil = Date.now() + 60000;
