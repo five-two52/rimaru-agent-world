@@ -110,6 +110,7 @@
         skyTime: 30,
         filter: 'all',
         followedAgentId: null,
+        manualCam: false,
         povMode: false,
         panelOpen: true,
         lastFeatureRadius: 75,
@@ -453,6 +454,7 @@
           camCtrl.spherical.phi = Math.max(0.18, Math.min(Math.PI / 2.08, camCtrl.spherical.phi - dy * 0.0065));
         } else if (camCtrl.isPanning) {
           state.followedAgentId = null;
+          state.manualCam = true;
           updateCamBanner(null);
           const panSpeed = camCtrl.spherical.radius * 0.0014;
           const forward = new THREE.Vector3();
@@ -1486,6 +1488,118 @@
         return agent;
       }
 
+      function findPlayerSpawnSpot() {
+        for (let attempt = 0; attempt < 80; attempt++) {
+          const angle = Math.random() * Math.PI * 2;
+          const radius = 14 + Math.random() * 16;
+          const x = Math.cos(angle) * radius;
+          const z = Math.sin(angle) * radius;
+          if (Math.abs(x - riverXAtZ(z)) < 8) continue;
+          if (Math.abs(z - river2ZAtX(x)) < 7) continue;
+          if (state.buildings.some(b => Math.hypot(b.x - x, b.z - z) < 11)) continue;
+          if (state.agents.some(a => Math.hypot(a.x - x, a.z - z) < 5)) continue;
+          return { x, z };
+        }
+        return { x: 18, z: 0 };
+      }
+
+      function createPlayerAgent() {
+        const spot = findPlayerSpawnSpot();
+        const heading = Math.random() * Math.PI * 2;
+        const storedName = (localStorage.getItem('rimaru_player_name') || '').trim();
+        const playerName = ((storedName && storedName.toLowerCase() !== 'explorer' ? storedName : 'You')).slice(0, 40);
+        const id = `me-${state.userId}`;
+        const mesh = createHumanoidBotMesh(0x22d3ee, id, 'Scout');
+        mesh.position.set(spot.x, 0, spot.z);
+        mesh.rotation.y = heading;
+
+        const agent = {
+          id,
+          name: playerName,
+          color: 0x22d3ee,
+          role: ROLES[0],
+          personality: 'Local Resident',
+          isPlayer: true,
+          playerId: state.userId,
+          x: spot.x,
+          z: spot.z,
+          y: 0,
+          heading,
+          chatHistory: [],
+          targetX: spot.x,
+          targetZ: spot.z,
+          pathQueue: [],
+          pathTargetKey: '',
+          speed: 6.5,
+          distanceTraveled: 0,
+          stepAccum: 0,
+          stuckTime: 0,
+          stuckRecoveryCooldown: 0,
+          commonSense: {
+            avoidRiverRisk: 1,
+            hazardTolerance: 0.65,
+            preferredBridgeId: null,
+            lastSafePosition: { x: spot.x, z: spot.z },
+            routeMemory: [],
+            socialThreshold: 35,
+            rechargeThreshold: 24
+          },
+          lastProgressX: spot.x,
+          lastProgressZ: spot.z,
+          walkPhase: Math.random() * Math.PI * 2,
+          energy: 100,
+          credits: 0,
+          skills: ['Local Knowledge'],
+          mind: {
+            goal: 'EXPLORE',
+            lastThought: 'You are here. Use WASD or Arrow keys to move.',
+            chatCooldown: 0,
+            learnCooldown: Infinity,
+            buildCooldown: Infinity,
+            state: 'IDLE',
+            partnerId: null,
+            emotion: 'curious',
+            will: 1,
+            curiosity: 100,
+            social: 100,
+            confidence: 100,
+            rest: 100,
+            relationships: {},
+            memories: [{ event: 'Joined the world as a local resident', importance: 3 }],
+            decisionCooldown: 0,
+            llmDeciding: false
+          },
+          mesh,
+          building: null,
+          job: jobForRole('Scout'),
+          work: { status: 'idle', progress: 0, task: null },
+          waveUntil: 0,
+          sleeping: false,
+          forcedWorkUntil: 0
+        };
+
+        agent.building = createBuildingForAgent(agent, spot.x, spot.z);
+        rebuildBuildingStoreys(agent.building, 2);
+        state.agents.push(agent);
+        addNote('world', `${playerName} joined the world as a local resident.`);
+        showToast('You are in the world — use WASD / Arrow keys to move.');
+        return agent;
+      }
+
+      function ensurePlayerAgent() {
+        const existing = state.agents.find(a => a.isPlayer && a.playerId === state.userId);
+        return existing || createPlayerAgent();
+      }
+
+      function focusPlayerAgent() {
+        const player = ensurePlayerAgent();
+        state.manualCam = false;
+        if (!state.followedAgentId || !state.agents.some(a => a.id === state.followedAgentId)) {
+          state.followedAgentId = player.id;
+        }
+        return player;
+      }
+
       // ==========================================
       // 9. THOUGHT BOXES & AGENT-TO-AGENT DIALOGUE
       // ==========================================
@@ -1992,9 +2106,11 @@
         a.waveUntil = now + 1100;
         b.waveUntil = now + 900;
         a.heading = Math.atan2(b.x - a.x, b.z - a.z);
-        b.heading = Math.atan2(a.x - b.x, a.z - b.z);
         a.mesh.rotation.y = a.heading;
-        b.mesh.rotation.y = b.heading;
+        if (!b.isPlayer) {
+          b.heading = Math.atan2(a.x - b.x, a.z - b.z);
+          b.mesh.rotation.y = b.heading;
+        }
         showThought(a, line, 'normal');
         spawnBeam(a.x, 2.6, a.z, b.x, 2.6, b.z, 0x38bdf8, 0.9);
         a.mind.relationships[b.id] = (a.mind.relationships[b.id] || 0) + 2;
@@ -2622,6 +2738,45 @@
         ag.mesh.rotation.y = ag.heading;
       }
 
+      function updatePlayerAgent(ag, dt, now) {
+        const keys = state.keysPressed;
+        const fwd = keys['KeyW'] || keys['ArrowUp'];
+        const back = keys['KeyS'] || keys['ArrowDown'];
+        const left = keys['KeyA'] || keys['ArrowLeft'];
+        const right = keys['KeyD'] || keys['ArrowRight'];
+        const moving = fwd || back || left || right;
+        const controlled = state.followedAgentId === ag.id && moving;
+
+        if (controlled) {
+          let desired = ag.heading;
+          if (left) desired = ag.heading + 0.9;
+          if (right) desired = ag.heading - 0.9;
+          if (back) desired = normalizeAngle(ag.heading + Math.PI * 0.85);
+          steerAndMoveForward(ag, desired, ag.speed * state.agentSpeedMult, dt, fwd || back);
+          ag.targetX = ag.x + Math.sin(ag.heading) * 12;
+          ag.targetZ = ag.z + Math.cos(ag.heading) * 12;
+          ag.mind.state = 'EXPLORING';
+          ag.mind.goal = 'EXPLORE';
+        } else {
+          ag.energy = Math.min(100, ag.energy + dt * 2);
+          ag.mind.state = 'IDLE';
+          const limbs = ag.mesh?.userData?.limbs;
+          if (limbs) {
+            const t = now * 0.001;
+            const sway = Math.sin(t) * 0.05;
+            limbs.leftArmPivot.rotation.x = sway;
+            limbs.rightArmPivot.rotation.x = -sway;
+            limbs.leftLegPivot.rotation.x = Math.sin(t * 0.9) * 0.04;
+            limbs.rightLegPivot.rotation.x = -Math.sin(t * 0.9) * 0.04;
+            if (limbs.torso) limbs.torso.rotation.x = Math.sin(t * 0.8) * 0.02;
+          }
+          const onBridge = state.bridges.some(b => Math.hypot(b.x - ag.x, b.z - ag.z) < 5.6);
+          ag.y = onBridge ? 0.58 : 0;
+          ag.mesh.position.set(ag.x, ag.y, ag.z);
+          ag.mesh.rotation.y = ag.heading;
+        }
+      }
+
       let lastTime = performance.now();
       let hudAccum = 0;
       let workPanelAccum = 0;
@@ -2742,6 +2897,14 @@
         }
 
         if (state.running) {
+          const player = state.agents.find(a => a.isPlayer && a.playerId === state.userId);
+          if (!player) {
+            const created = createPlayerAgent();
+            state.followedAgentId = created.id;
+            renderAgentsList();
+          } else if ((!state.followedAgentId || !state.agents.some(a => a.id === state.followedAgentId)) && !state.manualCam) {
+            state.followedAgentId = player.id;
+          }
           if (state.worldRadius < state.maxRadius && state.expansionRate > 0) {
             state.worldRadius = Math.min(state.maxRadius, state.worldRadius + state.expansionRate * dt);
             groundMesh.scale.set(state.worldRadius, 1, state.worldRadius);
@@ -2769,6 +2932,10 @@
             ag.mind.decisionCooldown -= dt;
 
             ag.stuckRecoveryCooldown = Math.max(0, (ag.stuckRecoveryCooldown || 0) - dt);
+            if (ag.isPlayer && ag.playerId === state.userId) {
+              updatePlayerAgent(ag, dt, now);
+              continue;
+            }
             if (ag.mind.state === 'EXPLORING') {
               const progress = Math.hypot(ag.x - (ag.lastProgressX ?? ag.x), ag.z - (ag.lastProgressZ ?? ag.z));
               if (progress >= 0.45) {
@@ -3075,7 +3242,7 @@
 
               if (ag.mind.chatCooldown <= 0) {
                 for (const other of state.agents) {
-                  if (other.id === ag.id || other.mind.state !== 'EXPLORING') continue;
+                  if (other.id === ag.id || other.isPlayer || other.mind.state !== 'EXPLORING') continue;
                   if (Math.hypot(other.x - ag.x, other.z - ag.z) < 7.8) {
                     startConversation(ag, other);
                     break;
@@ -3179,7 +3346,9 @@
                 ? 'bg-cyan-500/15 text-cyan-300'
                 : ag.mind.state === 'EXPLORING'
                   ? 'bg-cyan-500/15 text-cyan-300'
-                  : 'bg-purple-500/20 text-purple-300';
+                  : ag.mind.state === 'IDLE'
+                    ? 'bg-emerald-500/20 text-emerald-300'
+                    : 'bg-purple-500/20 text-purple-300';
           const task = ag.work?.task;
           const workLine = ag.mind.state === 'WORKING' && task
             ? `<div class="text-[10px] text-amber-300">Working: ${escapeHtml(task.title)} · ${Math.round((ag.work.progress || 0) * 100)}%</div>`
@@ -3191,14 +3360,17 @@
               <div class="flex flex-wrap items-center gap-1.5">
                 <span class="w-2.5 h-2.5 rounded-full" style="background:${hex}"></span>
                 <span class="font-semibold text-xs text-white">${escapeHtml(ag.name)}</span>
+                ${ag.isPlayer ? '<span class="px-1.5 py-0.5 rounded border border-cyan-400/40 bg-cyan-500/30 text-[9px] font-bold text-cyan-100">YOU</span>' : ''}
                 <span class="px-1.5 py-0.5 rounded border text-[9px] font-semibold ${ag.role.badgeClass}">${ag.role.name}</span>
                 <span class="px-1.5 py-0.5 rounded border text-[9px] font-medium ${ag.job?.badge || 'bg-slate-700/40 text-slate-300 border-slate-600/40'}">${escapeHtml(ag.job?.title || 'Worker')}</span>
                 <span class="px-1.5 py-0.5 rounded text-[9px] font-medium ${stateBadgeClass}">${ag.mind.state}</span>
               </div>
-              <div class="flex gap-1 shrink-0">
-                <button class="learn-agent-btn px-1.5 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-300 text-[10px] cursor-pointer" data-id="${ag.id}">Learn</button>
+              <div class="flex gap-1 shrink-0 items-center">
+                ${ag.isPlayer
+                  ? '<span class="text-[9px] font-medium text-cyan-300/80">WASD / Arrows to move</span>'
+                  : `<button class="learn-agent-btn px-1.5 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-300 text-[10px] cursor-pointer" data-id="${ag.id}">Learn</button>
                 <button class="build-agent-btn px-1.5 py-0.5 rounded bg-purple-500/20 hover:bg-purple-500/35 text-purple-300 text-[10px] cursor-pointer" data-id="${ag.id}">+Bot</button>
-                <button class="follow-btn px-2 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/35 text-cyan-300 text-[10px] cursor-pointer" data-id="${ag.id}">Follow</button>
+                <button class="follow-btn px-2 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/35 text-cyan-300 text-[10px] cursor-pointer" data-id="${ag.id}">Follow</button>`}
               </div>
             </div>
             ${workLine}
@@ -3979,6 +4151,7 @@
 
       document.getElementById('btn-focus-rimaru').addEventListener('click', () => {
         state.followedAgentId = null;
+        state.manualCam = true;
         camCtrl.target.set(0, 14, 0);
         camCtrl.spherical.radius = 85;
         updateCamBanner(null);
@@ -3998,6 +4171,7 @@
 
       document.getElementById('btn-free-cam').addEventListener('click', () => {
         state.followedAgentId = null;
+        state.manualCam = true;
         updateCamBanner(null);
       });
 
@@ -4507,6 +4681,8 @@
             work: a.work ? { progress: a.work.progress || 0, task: a.work.task || null } : null,
             sleeping: a.sleeping === true,
             forcedWorkUntil: a.forcedWorkUntil || 0,
+            isPlayer: a.isPlayer === true,
+            playerId: a.playerId || null,
             mind: {
               ...a.mind,
               memories: Array.isArray(a.mind.memories)
@@ -4696,6 +4872,7 @@
           extendRiverTo(state.worldRadius);
 
           for (const saved of payload.agents.slice(0, 40)) {
+            if (saved.isPlayer && saved.playerId && saved.playerId !== state.userId) continue;
             const role = ROLES.find(r => r.name === saved.role) || ROLES[0];
             const x = Number.isFinite(saved.x) ? saved.x : 0;
             const z = Number.isFinite(saved.z) ? saved.z : 0;
@@ -4732,7 +4909,7 @@
                 chatCooldown: Number(saved.mind?.chatCooldown) || 1,
                 learnCooldown: Number(saved.mind?.learnCooldown) || 8,
                 buildCooldown: Number(saved.mind?.buildCooldown) || 24,
-                state: ['EXPLORING', 'RECHARGING', 'TALKING', 'LISTENING', 'WORKING', 'GOING_TO_WORK'].includes(saved.mind?.state) ? saved.mind.state : 'EXPLORING',
+                state: ['EXPLORING', 'RECHARGING', 'TALKING', 'LISTENING', 'WORKING', 'GOING_TO_WORK', 'IDLE'].includes(saved.mind?.state) ? saved.mind.state : 'EXPLORING',
                 partnerId: null,
                 goal: String(saved.mind?.goal || 'EXPLORE'),
                 emotion: String(saved.mind?.emotion || 'curious'),
@@ -4752,7 +4929,9 @@
               work: { status: 'idle', progress: 0, task: null },
               waveUntil: 0,
               sleeping: saved.sleeping === true,
-              forcedWorkUntil: Number(saved.forcedWorkUntil) || 0
+              forcedWorkUntil: Number(saved.forcedWorkUntil) || 0,
+              isPlayer: saved.isPlayer === true,
+              playerId: saved.playerId || null
             };
             if (saved.work && typeof saved.work === 'object') {
               agent.work = {
@@ -4786,6 +4965,7 @@
           document.getElementById('btn-sim-speed').textContent = state.simSpeed + 'x';
           updateSkyColors(state.skyTime);
           updateCamBanner(null);
+          focusPlayerAgent();
           renderAgentsList();
           renderNotepad();
           if (state.workPanelVisible) renderWorkPanel();
@@ -5044,6 +5224,7 @@
         state.roomSaveConflict = false;
 
         for (const agentData of payload.agents.slice(0, 40)) {
+          if (agentData.isPlayer && agentData.playerId && agentData.playerId !== state.userId) continue;
           const role = ROLES.find(r => r.name === agentData.role) || ROLES[0];
           const x = Number.isFinite(agentData.x) ? agentData.x : 0;
           const z = Number.isFinite(agentData.z) ? agentData.z : 0;
@@ -5089,7 +5270,7 @@
               chatCooldown: Number(agentData.mind?.chatCooldown) || 1,
               learnCooldown: Number(agentData.mind?.learnCooldown) || 8,
               buildCooldown: Number(agentData.mind?.buildCooldown) || 24,
-              state: ['EXPLORING', 'RECHARGING', 'TALKING', 'LISTENING', 'WORKING', 'GOING_TO_WORK'].includes(agentData.mind?.state) ? agentData.mind.state : 'EXPLORING',
+              state: ['EXPLORING', 'RECHARGING', 'TALKING', 'LISTENING', 'WORKING', 'GOING_TO_WORK', 'IDLE'].includes(agentData.mind?.state) ? agentData.mind.state : 'EXPLORING',
               partnerId: null,
               emotion: String(agentData.mind?.emotion || 'curious'),
               will: Number(agentData.mind?.will) || 0.75,
@@ -5110,7 +5291,9 @@
             work: { status: 'idle', progress: 0, task: null },
             waveUntil: 0,
             sleeping: agentData.sleeping === true,
-            forcedWorkUntil: Number(agentData.forcedWorkUntil) || 0
+            forcedWorkUntil: Number(agentData.forcedWorkUntil) || 0,
+            isPlayer: agentData.isPlayer === true,
+            playerId: agentData.playerId || null
           };
           if (agentData.work && typeof agentData.work === 'object') {
             agent.work = {
@@ -5146,6 +5329,8 @@
         }
 
         addNote('world', restored ? 'Autosave restoration complete.' : 'Fresh world initialization complete.');
+        focusPlayerAgent();
+        renderAgentsList();
         requestAnimationFrame(() => {
           const loading = document.getElementById('loading-screen');
           if (loading) {
