@@ -374,12 +374,88 @@
       }
       updateSkyColors(state.skyTime);
 
-      const groundGeo = new THREE.CircleGeometry(1, 72);
+      // Procedural terrain texture: soft grass patches, worn soil, fine speckle,
+      // and a rocky rim toward the world edge. Ground stays flat at y = 0.
+      function createGroundTexture() {
+        const size = 1024;
+        const canvas = document.createElement('canvas');
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext('2d');
+
+        const palette = ['#4a7c4a', '#54864f', '#5d8f55', '#467a44', '#63915b', '#4f8250', '#5a8a52', '#3f6f40', '#6b9762'];
+
+        ctx.fillStyle = '#4c7c49';
+        ctx.fillRect(0, 0, size, size);
+
+        // Large soft patches of grass color variation.
+        for (let i = 0; i < 260; i++) {
+          const x = Math.random() * size;
+          const y = Math.random() * size;
+          const r = 60 + Math.random() * 180;
+          const grad = ctx.createRadialGradient(x, y, 0, x, y, r);
+          grad.addColorStop(0, palette[(Math.random() * palette.length) | 0]);
+          grad.addColorStop(1, 'rgba(76, 124, 73, 0)');
+          ctx.globalAlpha = 0.28 + Math.random() * 0.28;
+          ctx.fillStyle = grad;
+          ctx.beginPath();
+          ctx.arc(x, y, r, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.globalAlpha = 1;
+
+        // Soil / worn patches.
+        for (let i = 0; i < 90; i++) {
+          const x = Math.random() * size;
+          const y = Math.random() * size;
+          const r = 40 + Math.random() * 110;
+          const grad = ctx.createRadialGradient(x, y, 0, x, y, r);
+          grad.addColorStop(0, 'rgba(107, 91, 71, 0.55)');
+          grad.addColorStop(1, 'rgba(107, 91, 71, 0)');
+          ctx.fillStyle = grad;
+          ctx.beginPath();
+          ctx.arc(x, y, r, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        // Fine speckle for a grounded, non-flat look.
+        for (let i = 0; i < 14000; i++) {
+          const x = Math.random() * size;
+          const y = Math.random() * size;
+          ctx.fillStyle = Math.random() < 0.5 ? 'rgba(20, 40, 20, 0.10)' : 'rgba(190, 215, 160, 0.07)';
+          ctx.fillRect(x, y, 1 + Math.random() * 1.5, 1 + Math.random() * 1.5);
+        }
+
+        // Rocky rim: blends from grass to dark rock near the world edge.
+        const rimInner = 0.40;
+        const rimOuter = 0.50;
+        const rimGrad = ctx.createRadialGradient(
+          size / 2, size / 2, size * rimInner,
+          size / 2, size / 2, size * rimOuter
+        );
+        rimGrad.addColorStop(0, 'rgba(43, 43, 43, 0)');
+        rimGrad.addColorStop(0.7, 'rgba(58, 58, 58, 0.85)');
+        rimGrad.addColorStop(1, 'rgba(30, 30, 30, 1)');
+        ctx.fillStyle = rimGrad;
+        ctx.beginPath();
+        ctx.arc(size / 2, size / 2, size * rimOuter, 0, Math.PI * 2);
+        ctx.fill();
+
+        const texture = new THREE.CanvasTexture(canvas);
+        texture.encoding = THREE.sRGBEncoding;
+        texture.wrapS = THREE.ClampToEdgeWrapping;
+        texture.wrapT = THREE.ClampToEdgeWrapping;
+        texture.anisotropy = renderer.capabilities.getMaxAnisotropy();
+        return texture;
+      }
+
+      const groundGeo = new THREE.CircleGeometry(1, 128);
       groundGeo.rotateX(-Math.PI / 2);
       const groundMat = new THREE.MeshStandardMaterial({
-        color: 0x1e3a2f,
-        roughness: 0.92,
-        metalness: 0.05
+        color: 0xffffff,
+        map: createGroundTexture(),
+        roughness: 0.95,
+        metalness: 0.02
       });
       const groundMesh = new THREE.Mesh(groundGeo, groundMat);
       groundMesh.scale.set(state.worldRadius, 1, state.worldRadius);
@@ -2627,6 +2703,19 @@
       // ==========================================
       // 11. MINIMAP RADAR RENDERER
       // ==========================================
+      function updatePlayerHud() {
+        const el = document.getElementById('player-pos-hud');
+        if (!el) return;
+        const player = state.agents.find(a => a.isPlayer && a.playerId === state.userId);
+        if (!player) {
+          el.textContent = 'You: —, — m';
+          return;
+        }
+        const followed = state.agents.find(a => a.id === state.followedAgentId);
+        const followingYou = followed && followed.id === player.id;
+        el.textContent = `You: ${Math.round(player.x)}, ${Math.round(player.z)} m` + (followingYou ? ' • following you' : '');
+      }
+
       function drawMinimap() {
         const size = minimapCanvas.width;
         const half = size / 2;
@@ -2676,6 +2765,26 @@
           minimapCtx.arc(half + ag.x * scale, half + ag.z * scale, ag.id === state.followedAgentId ? 2.8 : 1.8, 0, Math.PI * 2);
           minimapCtx.fill();
         }
+
+        // Player marker + coordinates
+        const player = state.agents.find(a => a.isPlayer && a.playerId === state.userId);
+        if (player) {
+          const px = half + player.x * scale;
+          const pz = half + player.z * scale;
+          minimapCtx.strokeStyle = '#4ade80';
+          minimapCtx.lineWidth = 1.5;
+          minimapCtx.beginPath();
+          minimapCtx.arc(px, pz, 5, 0, Math.PI * 2);
+          minimapCtx.stroke();
+          minimapCtx.fillStyle = '#4ade80';
+          minimapCtx.font = 'bold 8px system-ui, sans-serif';
+          minimapCtx.textAlign = 'center';
+          minimapCtx.fillText('YOU', px, Math.max(9, pz - 7));
+          minimapCtx.fillStyle = '#cbd5e1';
+          minimapCtx.textAlign = 'left';
+          minimapCtx.fillText(`You ${Math.round(player.x)}, ${Math.round(player.z)}`, 4, 10);
+        }
+        updatePlayerHud();
       }
 
       // ==========================================
@@ -4242,7 +4351,8 @@
         if (!socketLive && !state.pollLive) return;
         if (now - lastViewBroadcast < 700) return;
         lastViewBroadcast = now;
-        const followed = state.agents.find(candidate => candidate.id === state.followedAgentId);
+        const player = state.agents.find(a => a.isPlayer && a.playerId === state.userId);
+        const followed = player || state.agents.find(candidate => candidate.id === state.followedAgentId);
         const payload = {
           agentId: `view-${state.userId}`,
           userId: state.userId,
@@ -4367,12 +4477,19 @@
         }
       }
 
+      function onPollVisibility() {
+        if (!state.pollLive || document.visibilityState !== 'visible') return;
+        pollLiveRoom();
+        publishPresence();
+      }
+
       function startPollingRoom() {
         if (state.pollTimer) return;
         state.pollLive = true;
         state.pollSeenChat = new Set();
         setPresenceLabel('Live (polling)', 'Live presence and movement via the shared room store (about every 2.5s).');
         if (shareModalOpen) renderShareModal();
+        document.addEventListener('visibilitychange', onPollVisibility);
         publishPresence();
         publishViewState(performance.now());
         state.pollTimer = setInterval(() => {
