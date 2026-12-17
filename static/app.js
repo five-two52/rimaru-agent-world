@@ -5422,7 +5422,19 @@
         };
       }
 
+      let worldSaveInFlight = false;
+
       async function persistWorldSave(showConfirmation = false) {
+        if (skipNextServerSave || worldSaveInFlight) return;
+        worldSaveInFlight = true;
+        try {
+          await persistWorldSaveInner(showConfirmation);
+        } finally {
+          worldSaveInFlight = false;
+        }
+      }
+
+      async function persistWorldSaveInner(showConfirmation = false) {
         if (skipNextServerSave) return;
         const payload = buildWorldSavePayload();
         let body = '';
