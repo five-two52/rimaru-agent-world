@@ -2637,6 +2637,43 @@
       const agentChatInput = document.getElementById('agent-chat-input');
       const agentChatTarget = document.getElementById('agent-chat-target');
 
+      function applyChatCommand(agent, text) {
+        const lower = text.trim().toLowerCase();
+        if (/^(follow|come)/.test(lower)) {
+          agent.mind.goal = 'SOCIALIZE';
+          agent.targetX = agent.x + Math.sin(agent.heading) * 12;
+          agent.targetZ = agent.z + Math.cos(agent.heading) * 12;
+          return 'Follow mode enabled. I will remain near your selected position.';
+        }
+        if (/^(stay|stop|wait|hold)/.test(lower)) {
+          agent.mind.goal = 'GUARD';
+          agent.targetX = agent.x;
+          agent.targetZ = agent.z;
+          return 'Holding position and guarding this location.';
+        }
+        if (/^(explore|wander|roam)/.test(lower)) {
+          agent.mind.goal = 'EXPLORE';
+          pickNewTarget(agent);
+          return 'Exploration goal accepted. Choosing a new route now.';
+        }
+        if (/^(recharge|rest|return home)/.test(lower)) {
+          agent.mind.goal = 'RECHARGE';
+          agent.mind.state = 'RECHARGING';
+          return 'Returning to the safest recharge location.';
+        }
+        if (/^(build|construct)/.test(lower)) {
+          agent.mind.goal = 'BUILD';
+          agent.credits = Math.max(agent.credits, 100);
+          return 'Build directive accepted. I will direct earned resources toward the tower.';
+        }
+        if (/^(learn|research|study)/.test(lower)) {
+          agent.mind.goal = 'LEARN';
+          learnSkillOnline(agent);
+          return 'Learning directive accepted. Starting a new skill search.';
+        }
+        return null;
+      }
+
       function createLocalAgentReply(agent, text) {
         const lower = text.toLowerCase();
         const senses = senseEnvironment(agent);
@@ -2695,11 +2732,30 @@
         return state.agents[0] || null;
       }
 
+      document.getElementById('agent-chat-mic')?.addEventListener('click', () => {
+        const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+        if (!SpeechRecognition) {
+          appendAgentChat('agent', 'Voice input is not supported by this browser.');
+          return;
+        }
+        const recognition = new SpeechRecognition();
+        recognition.lang = 'en-US';
+        recognition.interimResults = false;
+        recognition.maxAlternatives = 1;
+        recognition.onresult = event => {
+          agentChatInput.value = event.results[0][0].transcript;
+          document.getElementById('agent-chat-form')?.requestSubmit();
+        };
+        recognition.onerror = () => appendAgentChat('agent', 'I could not hear that clearly. Please try again.');
+        recognition.start();
+      });
+
       document.getElementById('agent-chat-form')?.addEventListener('submit', async (event) => {
         event.preventDefault();
         const text = agentChatInput?.value.trim();
         if (!text) return;
         const agent = getChatAgent();
+        const chatMode = document.getElementById('agent-chat-mode')?.value || 'single';
         if (!agent) {
           appendAgentChat('agent', 'No agent is available yet.');
           return;
@@ -2710,8 +2766,20 @@
         agentChatTarget.textContent = `Talking to ${agent.name}`;
         appendAgentChat('agent', 'Thinking...');
 
-        const localReply = createLocalAgentReply(agent, text);
-        appendAgentChat('agent', localReply);
+        const commandReply = applyChatCommand(agent, text);
+        const localReply = commandReply || createLocalAgentReply(agent, text);
+
+        if (chatMode === 'group') {
+          appendAgentChat('agent', `${agent.name}: ${localReply}`);
+          const nearby = state.agents.filter(other =>
+            other.id !== agent.id && Math.hypot(other.x - agent.x, other.z - agent.z) < 18
+          ).slice(0, 4);
+          for (const peer of nearby) {
+            appendAgentChat('agent', `${peer.name}: ${createLocalAgentReply(peer, text)}`);
+          }
+        } else {
+          appendAgentChat('agent', localReply);
+        }
         showThought(agent, localReply, 'reply');
 
         agent.chatHistory = agent.chatHistory || [];
@@ -2739,6 +2807,12 @@
 
           const neuralReply = data.reply || localReply;
           appendAgentChat('agent', neuralReply);
+          if ('speechSynthesis' in window) {
+            speechSynthesis.cancel();
+            const utterance = new SpeechSynthesisUtterance(neuralReply);
+            utterance.rate = 1;
+            speechSynthesis.speak(utterance);
+          }
           agent.chatHistory.push({ role: 'agent', text: neuralReply, at: Date.now(), neural: true });
           agent.chatHistory = agent.chatHistory.slice(-40);
           showThought(agent, data.reply || 'I am listening.', 'reply');
@@ -2753,6 +2827,10 @@
               ? 'I am near water and will use a bridge if needed.'
               : `I am ${agent.mind.emotion || 'curious'} and following ${agent.mind.goal || 'EXPLORE'}; I heard: "${text}"`;
           appendAgentChat('agent', fallbackReply);
+          if ('speechSynthesis' in window) {
+            speechSynthesis.cancel();
+            speechSynthesis.speak(new SpeechSynthesisUtterance(fallbackReply));
+          }
           showThought(agent, 'Neural link unavailable; local mind active.', 'reply');
         }
       });

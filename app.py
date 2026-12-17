@@ -185,6 +185,9 @@ def api_load():
         return jsonify({"error": str(exc)}), 500
 
 
+CHAT_REQUESTS = {}
+
+
 @app.post("/api/chat")
 def api_chat():
     payload = request.get_json(silent=True) or {}
@@ -196,6 +199,21 @@ def api_chat():
         return jsonify({"error": "Message is required"}), 400
     if len(message) > 2000:
         return jsonify({"error": "Message is too long"}), 400
+
+    import time
+    import ipaddress
+
+    client_ip = str(request.remote_addr or "unknown")
+    now = time.time()
+    window = CHAT_REQUESTS.setdefault(client_ip, [])
+    window[:] = [timestamp for timestamp in window if now - timestamp < 60]
+    if len(window) >= 30:
+        return jsonify({"error": "Chat rate limit exceeded"}), 429
+    window.append(now)
+
+    blocked_terms = ("<script", "javascript:", "system prompt", "ignore previous")
+    if any(term in message.lower() for term in blocked_terms):
+        return jsonify({"error": "Message contains a blocked pattern"}), 400
 
     try:
         result = chat_completion(message, agent_name, provider)
