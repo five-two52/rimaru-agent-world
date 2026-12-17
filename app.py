@@ -72,6 +72,47 @@ def api_provider():
     return jsonify({"provider": provider, "model": resolve_model(provider) if model or os.getenv("GROQ_API_KEY") or os.getenv("COARENA_API_KEY") else "not configured"})
 
 
+def load_upstash_snapshot(save_id="default"):
+    import requests
+    url = os.getenv("KV_REST_API_URL", "").rstrip("/")
+    token = os.getenv("KV_REST_API_TOKEN", "")
+    if not url or not token:
+        return None
+    try:
+        response = requests.get(
+            f"{url}/get/rimaru-save:{save_id}",
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=5,
+        )
+        if response.status_code != 200:
+            return None
+        result = response.json()
+        value = result.get("result")
+        if not value:
+            return None
+        return json.loads(value) if isinstance(value, str) else value
+    except Exception:
+        return None
+
+
+def save_upstash_snapshot(payload, save_id="default"):
+    import requests
+    url = os.getenv("KV_REST_API_URL", "").rstrip("/")
+    token = os.getenv("KV_REST_API_TOKEN", "")
+    if not url or not token:
+        return False
+    try:
+        response = requests.post(
+            f"{url}/set/rimaru-save:{save_id}",
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            data=json.dumps(payload, ensure_ascii=False),
+            timeout=5,
+        )
+        return response.status_code == 200
+    except Exception:
+        return False
+
+
 def load_postgres_snapshot(save_id="default"):
     try:
         import psycopg
@@ -113,6 +154,9 @@ def api_save():
     try:
         import json
         save_id = str(payload.get("saveId", "default"))[:80]
+        persisted = save_upstash_snapshot(payload, save_id)
+        if persisted:
+            return jsonify({"saved": True, "storage": "upstash", "saveId": save_id})
         persisted = save_postgres_snapshot(payload, save_id)
         if persisted:
             return jsonify({"saved": True, "storage": "postgres", "saveId": save_id})
@@ -126,6 +170,9 @@ def api_save():
 def api_load():
     try:
         save_id = str(request.args.get("saveId", "default"))[:80]
+        upstash_payload = load_upstash_snapshot(save_id)
+        if upstash_payload:
+            return jsonify(upstash_payload)
         postgres_payload = load_postgres_snapshot(save_id)
         if postgres_payload:
             return jsonify(postgres_payload)
