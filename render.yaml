@@ -26,6 +26,10 @@ services:
         sync: false
       - key: COARENA_MODEL
         sync: false
+      - key: KV_REST_API_URL
+        sync: false
+      - key: KV_REST_API_TOKEN
+        sync: false
     disk:
       name: rimaru-data
       mountPath: /var/data
