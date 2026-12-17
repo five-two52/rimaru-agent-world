@@ -229,7 +229,14 @@
             Test
           </button>
         </div>
-        <button id="btn-refresh-models" class="w-full py-1.5 rounded-lg bg-slate-700/70 hover:bg-slate-600 text-slate-200 text-[11px] font-semibold transition cursor-pointer">
+        <div class="grid grid-cols-2 gap-2">
+          <button id="btn-refresh-models" class="py-1.5 rounded-lg bg-slate-700/70 hover:bg-slate-600 text-slate-200 text-[11px] font-semibold transition cursor-pointer">
+            Refresh Models
+          </button>
+          <button id="btn-toggle-movement-debug" class="py-1.5 rounded-lg bg-slate-700/70 hover:bg-slate-600 text-slate-200 text-[11px] font-semibold transition cursor-pointer">
+            Debug: Off
+          </button>
+        </div>
           Refresh Models
         </button>
         <p id="llm-provider-status" class="text-[10px] text-slate-400">Checking provider status...</p>
@@ -244,6 +251,9 @@
       <div class="pt-2 border-t border-slate-700/60 space-y-2">
         <button id="btn-boost-area" class="w-full py-2 rounded-lg bg-emerald-500/25 hover:bg-emerald-500/40 text-emerald-200 font-semibold transition cursor-pointer">
           + Expand Area Burst (+15m Radius)
+        </button>
+        <button id="btn-stress-40" class="w-full py-2 rounded-lg bg-rose-500/20 hover:bg-rose-500/35 text-rose-200 font-semibold transition cursor-pointer">
+          Stress Test: Spawn Up to 40 Agents
         </button>
         <button id="btn-boost-distance" class="w-full py-2 rounded-lg bg-purple-500/25 hover:bg-purple-500/40 text-purple-200 font-semibold transition cursor-pointer">
           Boost Agent Exploration Range
@@ -262,6 +272,13 @@
       </div>
     </div>
   </aside>
+
+  <div id="movement-debug" class="fixed bottom-32 left-2 z-20 hidden w-52 rounded-xl border border-cyan-500/30 bg-slate-950/90 p-2 text-[10px] font-mono-code text-slate-300 shadow-xl">
+    <div class="mb-1 font-semibold text-cyan-300">Movement Telemetry</div>
+    <div>Avg Speed: <strong id="debug-avg-speed" class="text-white">0</strong></div>
+    <div>Stuck Agents: <strong id="debug-stuck-count" class="text-amber-300">0</strong></div>
+    <div>Active Paths: <strong id="debug-path-count" class="text-emerald-300">0</strong></div>
+  </div>
 
   <!-- Bottom-Left Minimap Radar + Camera Banner -->
   <div class="fixed bottom-2 left-2 right-2 z-20 flex flex-wrap items-end justify-between gap-2 pointer-events-none">

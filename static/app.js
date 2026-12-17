@@ -810,6 +810,7 @@
         scene.add(g);
         state.trees.push(g);
         state.obstacles.push({ x, z, r: 1.5 * scale, type: 'tree' });
+        navGridDirty = true;
       }
 
       function spawnRockOrCrystal(x, z) {
@@ -828,6 +829,7 @@
         mesh.receiveShadow = true;
         scene.add(mesh);
         state.obstacles.push({ x, z, r: 1.45, type: 'rock' });
+        navGridDirty = true;
       }
 
       function populateFeaturesInRing(minR, maxR, count) {
@@ -1021,6 +1023,7 @@
 
         state.buildings.push(building);
         state.obstacles.push({ x, z, r: 3.7, type: 'building' });
+        navGridDirty = true;
 
         const lbl = document.createElement('div');
         lbl.className = 'bld-label';
@@ -1202,7 +1205,7 @@
         hoverRing.position.y = 0.08;
         root.add(hoverRing);
 
-        root.userData.limbs = { leftArmPivot, rightArmPivot, leftLegPivot, rightLegPivot, hoverRing };
+        root.userData.limbs = { torso, leftArmPivot, rightArmPivot, leftLegPivot, rightLegPivot, hoverRing };
         scene.add(root);
         return root;
       }
@@ -1253,6 +1256,8 @@
           heading: spawnAngle,
           targetX: (Math.random() - 0.5) * state.worldRadius,
           targetZ: (Math.random() - 0.5) * state.worldRadius,
+          pathQueue: [],
+          pathTargetKey: '',
           speed: (4.5 + Math.random() * 2.0) * role.speedMult,
           distanceTraveled: 0,
           stepAccum: 0,
@@ -1537,6 +1542,8 @@
       // 12. SIMULATION LOOP
       // ==========================================
       function pickNewTarget(agent) {
+        agent.pathQueue = [];
+        agent.pathTargetKey = '';
         // 35% chance to actively seek another agent to talk to!
         if (state.agents.length > 1 && Math.random() < 0.35 && agent.mind.chatCooldown <= 2) {
           const others = state.agents.filter(o => o.id !== agent.id);
@@ -1551,12 +1558,148 @@
         const r = minTargetR + Math.sqrt(Math.random()) * Math.max(4, maxR - minTargetR);
         agent.targetX = Math.cos(angle) * r;
         agent.targetZ = Math.sin(angle) * r;
+        refreshAgentPath(agent);
+      }
+
+      function refreshAgentPath(agent) {
+        const start = navWorldToCell(agent.x, agent.z);
+        const goal = navWorldToCell(agent.targetX, agent.targetZ);
+        const targetKey = `${goal.cx},${goal.cz}`;
+        if (agent.pathTargetKey === targetKey && agent.pathQueue?.length) return;
+        const path = astarPath(start, goal);
+        agent.pathTargetKey = targetKey;
+        agent.pathQueue = path ? path.slice(1).map(cell => navCellToWorld(cell.cx, cell.cz)) : [];
       }
 
       function normalizeAngle(a) {
         while (a > Math.PI) a -= Math.PI * 2;
         while (a < -Math.PI) a += Math.PI * 2;
         return a;
+      }
+
+      const NAV_GRID_SIZE = 6;
+      const NAV_GRID_HALF = 260;
+      const NAV_REBUILD_MS = 900;
+      let navGridDirty = true;
+      let navGridBuiltAt = 0;
+      const NAV_CELL = new Map();
+
+      function navKey(cx, cz) { return `${cx},${cz}`; }
+
+      function navWorldToCell(x, z) {
+        return {
+          cx: Math.round(x / NAV_GRID_SIZE),
+          cz: Math.round(z / NAV_GRID_SIZE)
+        };
+      }
+
+      function navCellToWorld(cx, cz) {
+        return { x: cx * NAV_GRID_SIZE, z: cz * NAV_GRID_SIZE };
+      }
+
+      function rebuildNavGrid(now = performance.now()) {
+        NAV_CELL.clear();
+        const limit = Math.ceil(NAV_GRID_HALF / NAV_GRID_SIZE);
+        for (let cx = -limit; cx <= limit; cx++) {
+          for (let cz = -limit; cz <= limit; cz++) {
+            const world = navCellToWorld(cx, cz);
+            if (Math.hypot(world.x, world.z) > state.worldRadius - 3) continue;
+
+            let blocked = false;
+            for (const obs of nearbyObstacles(world.x, world.z, 7)) {
+              if (Math.hypot(world.x - obs.x, world.z - obs.z) < obs.r + 1.25) {
+                blocked = true;
+                break;
+              }
+            }
+
+            if (!blocked) {
+              const mainRiverDistance = Math.abs(world.x - riverXAtZ(world.z));
+              const tributaryDistance = Math.abs(world.z - river2ZAtX(world.x));
+              if (mainRiverDistance < 3.9 || tributaryDistance < 3.2) {
+                const onBridge = state.bridges.some(b => Math.hypot(world.x - b.x, world.z - b.z) < 5.8);
+                if (!onBridge) blocked = true;
+              }
+            }
+
+            NAV_CELL.set(navKey(cx, cz), !blocked);
+          }
+        }
+        navGridBuiltAt = now;
+        navGridDirty = false;
+      }
+
+      function navNearestWalkable(cx, cz, radius = 5) {
+        if (NAV_CELL.get(navKey(cx, cz)) === true) return { cx, cz };
+        for (let r = 1; r <= radius; r++) {
+          for (let dx = -r; dx <= r; dx++) {
+            for (let dz = -r; dz <= r; dz++) {
+              if (Math.abs(dx) !== r && Math.abs(dz) !== r) continue;
+              if (NAV_CELL.get(navKey(cx + dx, cz + dz)) === true) return { cx: cx + dx, cz: cz + dz };
+            }
+          }
+        }
+        return null;
+      }
+
+      function astarPath(start, goal) {
+        if (navGridDirty || performance.now() - navGridBuiltAt > NAV_REBUILD_MS) rebuildNavGrid();
+
+        const startPos = navNearestWalkable(start.cx, start.cz);
+        const goalPos = navNearestWalkable(goal.cx, goal.cz);
+        if (!startPos || !goalPos) return null;
+
+        const open = new Map([[navKey(startPos.cx, startPos.cz), 0]]);
+        const cameFrom = new Map();
+        const gScore = new Map([[navKey(startPos.cx, startPos.cz), 0]]);
+
+        function heuristic(cx, cz) {
+          return Math.hypot(goalPos.cx - cx, goalPos.cz - cz);
+        }
+
+        let guard = 0;
+        while (open.size && guard++ < 1800) {
+          let currentKey = null;
+          let bestF = Infinity;
+          for (const [key, g] of open) {
+            const [cx, cz] = key.split(',').map(Number);
+            const f = g + heuristic(cx, cz);
+            if (f < bestF) {
+              bestF = f;
+              currentKey = key;
+            }
+          }
+
+          open.delete(currentKey);
+          const [cx, cz] = currentKey.split(',').map(Number);
+          if (cx === goalPos.cx && cz === goalPos.cz) {
+            const path = [{ cx, cz }];
+            let cursor = currentKey;
+            while (cameFrom.has(cursor)) {
+              cursor = cameFrom.get(cursor);
+              const [px, pz] = cursor.split(',').map(Number);
+              path.unshift({ cx: px, cz: pz });
+            }
+            return path;
+          }
+
+          for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]]) {
+            const nx = cx + dx;
+            const nz = cz + dz;
+            const neighborKey = navKey(nx, nz);
+            if (NAV_CELL.get(neighborKey) !== true) continue;
+            if (dx !== 0 && dz !== 0) {
+              if (NAV_CELL.get(navKey(cx + dx, cz)) !== true || NAV_CELL.get(navKey(cx, cz + dz)) !== true) continue;
+            }
+            const tentative = gScore.get(currentKey) + (dx && dz ? 1.414 : 1);
+            if (tentative < (gScore.get(neighborKey) ?? Infinity)) {
+              cameFrom.set(neighborKey, currentKey);
+              gScore.set(neighborKey, tentative);
+              open.set(neighborKey, tentative);
+            }
+          }
+        }
+        return null;
       }
 
       const OBSTACLE_CELL_SIZE = 24;
@@ -1575,6 +1718,7 @@
           nextGrid.get(key).push(obstacle);
         }
         obstacleGrid = nextGrid;
+        navGridDirty = false;
         obstacleGridBuiltAt = now;
       }
 
@@ -1653,12 +1797,13 @@
           ag.credits += step * 0.18;
 
           ag.walkPhase += step * 2.2;
-          const swing = Math.sin(ag.walkPhase) * 0.65;
+          const swing = Math.sin(ag.walkPhase) * Math.min(0.78, 0.48 + moveSpeed * 0.025);
           const limbs = ag.mesh.userData.limbs;
           limbs.leftArmPivot.rotation.x = swing;
           limbs.rightArmPivot.rotation.x = -swing;
           limbs.leftLegPivot.rotation.x = -swing;
           limbs.rightLegPivot.rotation.x = swing;
+          if (limbs.torso) limbs.torso.rotation.x = Math.min(0.12, (1 - turnSlowdown) * 0.24);
         }
 
         // 4. Hard collision resolution against nearby trees, buildings, and landmarks.
@@ -1678,7 +1823,7 @@
           }
         }
 
-        // 5. Bot-to-bot separation so bots don't walk through each other
+        // 5. Predictive crowd avoidance + role formation offset
         for (const other of state.agents) {
           if (other.id === ag.id) continue;
           if (Math.abs(other.x - ag.x) > 2.5 || Math.abs(other.z - ag.z) > 2.5) continue;
@@ -1689,6 +1834,16 @@
             const push = (1.5 - bDist) * 0.5;
             ag.x += (bx / bDist) * push;
             ag.z += (bz / bDist) * push;
+          }
+
+          if (bDist < 9 && bDist > 0.01) {
+            const relSpeedX = ag.speed * Math.sin(ag.heading) - other.speed * Math.sin(other.heading);
+            const relSpeedZ = ag.speed * Math.cos(ag.heading) - other.speed * Math.cos(other.heading);
+            const closing = (bx * relSpeedX + bz * relSpeedZ) / Math.max(0.01, bDist);
+            if (closing < -0.8) {
+              const side = (ag.id.charCodeAt(ag.id.length - 1) % 2 === 0) ? 1 : -1;
+              ag.heading = normalizeAngle(ag.heading + side * Math.min(0.32, 0.12 + (-closing * 0.025)) * dt * 8);
+            }
           }
         }
 
@@ -2043,6 +2198,24 @@
                 }
               }
 
+              refreshAgentPath(ag);
+
+              if (state.agents.length > 3) {
+                const roleIndex = ['Scout', 'Builder', 'Scholar'].indexOf(ag.role.name);
+                const formationSide = roleIndex === 0 ? -1 : roleIndex === 1 ? 1 : 0;
+                const formationOffset = formationSide * 2.2;
+                goalX += Math.cos(ag.heading) * formationOffset;
+                goalZ -= Math.sin(ag.heading) * formationOffset;
+              }
+              if (ag.pathQueue?.length) {
+                const waypoint = ag.pathQueue[0];
+                if (Math.hypot(waypoint.x - ag.x, waypoint.z - ag.z) < 3.5) ag.pathQueue.shift();
+                else {
+                  goalX = waypoint.x;
+                  goalZ = waypoint.z;
+                }
+              }
+
               const dx = goalX - ag.x;
               const dz = goalZ - ag.z;
               const goalDist = Math.hypot(dx, dz);
@@ -2090,6 +2263,18 @@
           document.getElementById('stat-buildings').textContent = state.buildings.length + 1;
           document.getElementById('stat-distance').textContent = Math.round(state.totalDistance).toLocaleString() + ' m';
           document.getElementById('stat-radius').textContent = state.worldRadius.toFixed(0) + ' m';
+
+          const avgSpeed = state.agents.length
+            ? state.agents.reduce((sum, agent) => sum + agent.speed, 0) / state.agents.length
+            : 0;
+          const stuckCount = state.agents.filter(agent => (agent.stuckTime || 0) >= 2).length;
+          const pathCount = state.agents.reduce((sum, agent) => sum + (agent.pathQueue?.length || 0), 0);
+          const avgSpeedEl = document.getElementById('debug-avg-speed');
+          const stuckEl = document.getElementById('debug-stuck-count');
+          const pathEl = document.getElementById('debug-path-count');
+          if (avgSpeedEl) avgSpeedEl.textContent = avgSpeed.toFixed(1);
+          if (stuckEl) stuckEl.textContent = String(stuckCount);
+          if (pathEl) pathEl.textContent = String(pathCount);
           drawMinimap();
         }
 
@@ -2790,6 +2975,24 @@
           spawnAgent('Area Boost', true);
         }
         showToast(`Area boosted to R=${state.worldRadius.toFixed(0)}m`);
+      });
+
+      document.getElementById('btn-toggle-movement-debug').addEventListener('click', (e) => {
+        const panel = document.getElementById('movement-debug');
+        if (!panel) return;
+        const show = panel.classList.contains('hidden');
+        panel.classList.toggle('hidden', !show);
+        e.target.textContent = show ? 'Debug: On' : 'Debug: Off';
+      });
+
+      document.getElementById('btn-stress-40').addEventListener('click', () => {
+        let spawned = 0;
+        while (state.agents.length < 40) {
+          spawnAgent('Stress Test', true);
+          spawned++;
+        }
+        showToast(`Stress test active: ${state.agents.length} agents`);
+        addNote('world', `Stress test spawned ${spawned} agents (${state.agents.length} total).`);
       });
 
       document.getElementById('btn-boost-distance').addEventListener('click', () => {
