@@ -452,6 +452,8 @@
         const ag = state.agents.find(a => a.id === id);
         if (ag) {
           camCtrl.spherical.radius = Math.min(camCtrl.spherical.radius, 36);
+          const chatTarget = document.getElementById('agent-chat-target');
+          if (chatTarget) chatTarget.textContent = `Talking to ${ag.name}`;
           updateCamBanner(ag.name);
           showToast(`Following ${ag.name} (${ag.skills.length} skills)`);
         }
@@ -2623,6 +2625,77 @@
           loadLlmModels(llmProviderState.provider);
         });
       }
+
+      const agentChatMessages = document.getElementById('agent-chat-messages');
+      const agentChatInput = document.getElementById('agent-chat-input');
+      const agentChatTarget = document.getElementById('agent-chat-target');
+
+      function appendAgentChat(role, text) {
+        if (!agentChatMessages) return;
+        const row = document.createElement('div');
+        row.className = role === 'you' ? 'mb-1 text-right text-cyan-200' : 'mb-1 text-left text-slate-200';
+        row.textContent = `${role === 'you' ? 'You' : 'Agent'}: ${text}`;
+        agentChatMessages.appendChild(row);
+        while (agentChatMessages.children.length > 60) agentChatMessages.removeChild(agentChatMessages.firstChild);
+        agentChatMessages.scrollTop = agentChatMessages.scrollHeight;
+      }
+
+      function getChatAgent() {
+        if (state.followedAgentId) {
+          return state.agents.find(agent => agent.id === state.followedAgentId) || null;
+        }
+        return state.agents[0] || null;
+      }
+
+      document.getElementById('agent-chat-form')?.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const text = agentChatInput?.value.trim();
+        if (!text) return;
+        const agent = getChatAgent();
+        if (!agent) {
+          appendAgentChat('agent', 'No agent is available yet.');
+          return;
+        }
+
+        appendAgentChat('you', text);
+        agentChatInput.value = '';
+        agentChatTarget.textContent = `Talking to ${agent.name}`;
+        appendAgentChat('agent', 'Thinking...');
+
+        try {
+          const response = await fetch('/api/chat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              provider: llmProviderState.provider,
+              agentName: agent.name,
+              message: text
+            })
+          });
+          const data = await response.json();
+          if (!response.ok) throw new Error(data.detail || data.error || 'Agent chat failed');
+
+          if (agentChatMessages?.lastElementChild) agentChatMessages.lastElementChild.remove();
+          appendAgentChat('agent', data.reply || 'I am listening.');
+          showThought(agent, data.reply || 'I am listening.', 'reply');
+          addNote('chat', `You -> ${agent.name}: "${text}"`);
+          addNote('chat', `${agent.name} -> You: "${data.reply || 'I am listening.'}"`);
+        } catch (error) {
+          if (agentChatMessages?.lastElementChild) agentChatMessages.lastElementChild.remove();
+          appendAgentChat('agent', 'My neural link is unavailable. I will keep using local common sense.');
+          showThought(agent, 'Neural link unavailable; local mind active.', 'reply');
+        }
+      });
+
+      document.getElementById('btn-toggle-agent-chat')?.addEventListener('click', (event) => {
+        const chatbox = document.getElementById('agent-chatbox');
+        if (!chatbox) return;
+        const messages = document.getElementById('agent-chat-messages');
+        const form = document.getElementById('agent-chat-form');
+        const collapsed = messages?.classList.toggle('hidden');
+        form?.classList.toggle('hidden', Boolean(collapsed));
+        event.target.textContent = collapsed ? '+' : '−';
+      });
 
       document.getElementById('btn-toggle-sim').addEventListener('click', (e) => {
         state.running = !state.running;
