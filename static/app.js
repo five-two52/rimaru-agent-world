@@ -2682,7 +2682,13 @@
           addNote('chat', `${agent.name} -> You: "${data.reply || 'I am listening.'}"`);
         } catch (error) {
           if (agentChatMessages?.lastElementChild) agentChatMessages.lastElementChild.remove();
-          appendAgentChat('agent', 'My neural link is unavailable. I will keep using local common sense.');
+          const senses = senseEnvironment(agent);
+          const fallbackReply = agent.energy < 25
+            ? `I'm conserving energy near (${agent.x.toFixed(0)}, ${agent.z.toFixed(0)}).` 
+            : senses.nearMainRiver || senses.nearTributary
+              ? 'I am near water and will use a bridge if needed.'
+              : `I am ${agent.mind.emotion || 'curious'} and following ${agent.mind.goal || 'EXPLORE'}; I heard: "${text}"`;
+          appendAgentChat('agent', fallbackReply);
           showThought(agent, 'Neural link unavailable; local mind active.', 'reply');
         }
       });
