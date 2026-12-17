@@ -1256,6 +1256,10 @@
           speed: (4.5 + Math.random() * 2.0) * role.speedMult,
           distanceTraveled: 0,
           stepAccum: 0,
+          stuckTime: 0,
+          stuckRecoveryCooldown: 0,
+          lastProgressX: startX,
+          lastProgressZ: startZ,
           walkPhase: Math.random() * Math.PI * 2,
           energy: 75 + Math.random() * 25,
           credits: 20,
@@ -1591,6 +1595,15 @@
       }
 
       function steerAndMoveForward(ag, desiredHeading, moveSpeed, dt, allowWalk = true, arrivalDistance = Infinity) {
+        const maxSubstep = 1 / 30;
+        const substepCount = Math.max(1, Math.ceil(dt / maxSubstep));
+        const substepDt = dt / substepCount;
+        for (let i = 0; i < substepCount; i++) {
+          steerAndMoveSubstep(ag, desiredHeading, moveSpeed, substepDt, allowWalk, arrivalDistance);
+        }
+      }
+
+      function steerAndMoveSubstep(ag, desiredHeading, moveSpeed, dt, allowWalk = true, arrivalDistance = Infinity) {
         // 1. Environment awareness: sense obstacles ahead of the bot
         const lookAhead = 5.8;
         let avoidOffset = 0;
@@ -1841,6 +1854,33 @@
             ag.mind.learnCooldown -= dt;
             ag.mind.buildCooldown -= dt;
             ag.mind.decisionCooldown -= dt;
+
+            ag.stuckRecoveryCooldown = Math.max(0, (ag.stuckRecoveryCooldown || 0) - dt);
+            if (ag.mind.state === 'EXPLORING') {
+              const progress = Math.hypot(ag.x - (ag.lastProgressX ?? ag.x), ag.z - (ag.lastProgressZ ?? ag.z));
+              if (progress >= 0.45) {
+                ag.lastProgressX = ag.x;
+                ag.lastProgressZ = ag.z;
+                ag.stuckTime = 0;
+              } else {
+                ag.stuckTime = (ag.stuckTime || 0) + dt;
+              }
+
+              if (ag.stuckTime >= 3.5 && ag.stuckRecoveryCooldown <= 0) {
+                pickNewTarget(ag);
+                ag.heading = normalizeAngle(ag.heading + (Math.random() < 0.5 ? -1 : 1) * (0.45 + Math.random() * 0.45));
+                ag.lastProgressX = ag.x;
+                ag.lastProgressZ = ag.z;
+                ag.stuckTime = 0;
+                ag.stuckRecoveryCooldown = 4;
+                ag.mind.memories.push({ event: 'Replanned route after getting blocked.', importance: 1 });
+                ag.mind.memories = ag.mind.memories.slice(-20);
+              }
+            } else {
+              ag.stuckTime = 0;
+              ag.lastProgressX = ag.x;
+              ag.lastProgressZ = ag.z;
+            }
 
             ag.mind.rest = ag.energy;
             ag.mind.curiosity = Math.max(0, Math.min(100, ag.mind.curiosity - dt * 0.12));
@@ -2539,6 +2579,10 @@
               speed: a.speed,
               distanceTraveled: a.distanceTraveled,
               stepAccum: a.stepAccum,
+              stuckTime: a.stuckTime,
+              stuckRecoveryCooldown: a.stuckRecoveryCooldown,
+              lastProgressX: a.lastProgressX,
+              lastProgressZ: a.lastProgressZ,
               walkPhase: a.walkPhase,
               energy: a.energy,
               credits: a.credits,
@@ -2645,6 +2689,10 @@
               speed: Number(saved.speed) || 5,
               distanceTraveled: Number(saved.distanceTraveled) || 0,
               stepAccum: Number(saved.stepAccum) || 0,
+              stuckTime: Number(saved.stuckTime) || 0,
+              stuckRecoveryCooldown: Number(saved.stuckRecoveryCooldown) || 0,
+              lastProgressX: Number.isFinite(saved.lastProgressX) ? saved.lastProgressX : x,
+              lastProgressZ: Number.isFinite(saved.lastProgressZ) ? saved.lastProgressZ : z,
               walkPhase: Number(saved.walkPhase) || 0,
               energy: Math.max(0, Math.min(100, Number(saved.energy) || 100)),
               credits: Math.max(0, Number(saved.credits) || 0),
