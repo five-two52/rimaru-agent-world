@@ -25,12 +25,30 @@ SAVE_FILE = DATA_DIR / "rimaru-save.json"
 LAST_SAVE_STORAGE = {"backend": None, "saveId": None, "at": None}
 
 
+def _env_first(*names):
+    for name in names:
+        value = os.getenv(name, "").strip()
+        if value:
+            return value
+    return ""
+
+
+def upstash_config():
+    # Accept both the Vercel KV names and the newer Upstash marketplace names.
+    url = _env_first("KV_REST_API_URL", "UPSTASH_REDIS_REST_URL").rstrip("/")
+    token = _env_first("KV_REST_API_TOKEN", "UPSTASH_REDIS_REST_TOKEN")
+    return url, token
+
+
+def postgres_dsn():
+    return _env_first("POSTGRES_URL", "DATABASE_URL", "POSTGRES_PRISMA_URL")
+
+
 def configured_storage_backend():
-    url = os.getenv("KV_REST_API_URL", "").strip()
-    token = os.getenv("KV_REST_API_TOKEN", "").strip()
+    url, token = upstash_config()
     if url.startswith("http") and token:
         return "upstash"
-    if (os.getenv("POSTGRES_URL") or os.getenv("DATABASE_URL", "")).strip():
+    if postgres_dsn():
         return "postgres"
     return "local"
 
@@ -312,8 +330,7 @@ def api_provider():
 
 def load_upstash_snapshot(save_id="default"):
     import requests
-    url = os.getenv("KV_REST_API_URL", "").rstrip("/")
-    token = os.getenv("KV_REST_API_TOKEN", "")
+    url, token = upstash_config()
     if not url or not token:
         return None
     try:
@@ -335,8 +352,7 @@ def load_upstash_snapshot(save_id="default"):
 
 def save_upstash_snapshot(payload, save_id="default"):
     import requests
-    url = os.getenv("KV_REST_API_URL", "").rstrip("/")
-    token = os.getenv("KV_REST_API_TOKEN", "")
+    url, token = upstash_config()
     if not url or not token:
         return False
     try:
@@ -356,7 +372,7 @@ def load_postgres_snapshot(save_id="default"):
         import psycopg
     except ImportError:
         return None
-    dsn = os.getenv("POSTGRES_URL") or os.getenv("DATABASE_URL")
+    dsn = postgres_dsn()
     if not dsn:
         return None
     with psycopg.connect(dsn, connect_timeout=5) as conn:
@@ -371,7 +387,7 @@ def save_postgres_snapshot(payload, save_id="default"):
         import psycopg
     except ImportError:
         return False
-    dsn = os.getenv("POSTGRES_URL") or os.getenv("DATABASE_URL")
+    dsn = postgres_dsn()
     if not dsn:
         return False
     with psycopg.connect(dsn, connect_timeout=5) as conn:
@@ -450,9 +466,21 @@ def api_storage():
         )
         if configured != "local":
             hint = f"{configured} is configured but the last save fell back to local storage. Check its credentials and connectivity."
+    url, token = upstash_config()
+    detected = {
+        "KV_REST_API_URL": bool(os.getenv("KV_REST_API_URL", "").strip()),
+        "KV_REST_API_TOKEN": bool(os.getenv("KV_REST_API_TOKEN", "").strip()),
+        "UPSTASH_REDIS_REST_URL": bool(os.getenv("UPSTASH_REDIS_REST_URL", "").strip()),
+        "UPSTASH_REDIS_REST_TOKEN": bool(os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip()),
+        "POSTGRES_URL": bool(os.getenv("POSTGRES_URL", "").strip()),
+        "DATABASE_URL": bool(os.getenv("DATABASE_URL", "").strip()),
+    }
     return jsonify({
         "backend": backend,
         "configured": configured,
+        "upstashUrlLooksValid": url.startswith("http"),
+        "upstashTokenPresent": bool(token),
+        "detectedEnv": detected,
         "durable": durable,
         "serverless": bool(os.getenv("VERCEL")),
         "lastSave": LAST_SAVE_STORAGE,
