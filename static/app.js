@@ -1555,28 +1555,64 @@
         return a;
       }
 
-      function steerAndMoveForward(ag, desiredHeading, moveSpeed, dt, allowWalk = true) {
+      const OBSTACLE_CELL_SIZE = 24;
+      let obstacleGrid = new Map();
+      let obstacleGridBuiltAt = 0;
+
+      function obstacleCellKey(x, z) {
+        return `${Math.floor(x / OBSTACLE_CELL_SIZE)},${Math.floor(z / OBSTACLE_CELL_SIZE)}`;
+      }
+
+      function rebuildObstacleGrid(now = performance.now()) {
+        const nextGrid = new Map();
+        for (const obstacle of state.obstacles) {
+          const key = obstacleCellKey(obstacle.x, obstacle.z);
+          if (!nextGrid.has(key)) nextGrid.set(key, []);
+          nextGrid.get(key).push(obstacle);
+        }
+        obstacleGrid = nextGrid;
+        obstacleGridBuiltAt = now;
+      }
+
+      function nearbyObstacles(x, z, range = 12) {
+        if (!obstacleGridBuiltAt) rebuildObstacleGrid();
+        const minCellX = Math.floor((x - range) / OBSTACLE_CELL_SIZE);
+        const maxCellX = Math.floor((x + range) / OBSTACLE_CELL_SIZE);
+        const minCellZ = Math.floor((z - range) / OBSTACLE_CELL_SIZE);
+        const maxCellZ = Math.floor((z + range) / OBSTACLE_CELL_SIZE);
+        const nearby = [];
+        for (let cx = minCellX; cx <= maxCellX; cx++) {
+          for (let cz = minCellZ; cz <= maxCellZ; cz++) {
+            const bucket = obstacleGrid.get(`${cx},${cz}`);
+            if (bucket) nearby.push(...bucket);
+          }
+        }
+        return nearby;
+      }
+
+      function steerAndMoveForward(ag, desiredHeading, moveSpeed, dt, allowWalk = true, arrivalDistance = Infinity) {
         // 1. Environment awareness: sense obstacles ahead of the bot
         const lookAhead = 5.8;
         let avoidOffset = 0;
         const fx = Math.sin(ag.heading);
         const fz = Math.cos(ag.heading);
 
-        for (const obs of state.obstacles) {
+        for (const obs of nearbyObstacles(ag.x, ag.z, 12)) {
           const ox = obs.x - ag.x;
           const oz = obs.z - ag.z;
           const dist = Math.hypot(ox, oz);
-          const safeDist = obs.r + lookAhead;
-          if (dist < safeDist && dist > 0.01) {
-            const forwardDot = (ox * fx + oz * fz) / dist;
-            if (forwardDot > 0.35) {
-              // Cross product to decide left vs right turn around obstacle
-              const cross = fx * oz - fz * ox;
-              const urgency = 1 - Math.min(1, (dist - obs.r) / lookAhead);
-              avoidOffset += (cross >= 0 ? -1 : 1) * (1.35 + urgency * 1.6);
-            }
+          if (dist <= 0.01) continue;
+
+          const forwardDot = (ox * fx + oz * fz) / dist;
+          const clearance = dist - obs.r;
+          if (forwardDot > 0.15 && clearance < lookAhead) {
+            // Apply a proportional side-steer instead of a near-180-degree evasive turn.
+            const cross = fx * oz - fz * ox;
+            const urgency = Math.max(0, Math.min(1, (lookAhead - clearance) / lookAhead));
+            avoidOffset += (cross >= 0 ? -1 : 1) * urgency * forwardDot * 0.9;
           }
         }
+        avoidOffset = Math.max(-1.0, Math.min(1.0, avoidOffset));
 
         // 2. Smooth turning (never snap or walk backward)
         const finalTargetHeading = normalizeAngle(desiredHeading + avoidOffset);
@@ -1591,7 +1627,10 @@
         // 3. Move strictly forward in the direction the bot is facing
         if (allowWalk) {
           const turnSlowdown = Math.max(0.35, 1 - Math.abs(angleDiff) / Math.PI);
-          const step = moveSpeed * turnSlowdown * dt;
+          const arrivalSlowdown = Number.isFinite(arrivalDistance)
+            ? Math.max(0.35, Math.min(1, arrivalDistance / 7))
+            : 1;
+          const step = moveSpeed * turnSlowdown * arrivalSlowdown * dt;
           ag.x += Math.sin(ag.heading) * step;
           ag.z += Math.cos(ag.heading) * step;
           ag.distanceTraveled += step;
@@ -1609,13 +1648,9 @@
           limbs.rightLegPivot.rotation.x = swing;
         }
 
-        // 4. Hard collision resolution so bots NEVER pass through trees, buildings, or Rimaru
-        for (const obs of state.obstacles) {
-          const dxToObs = ag.x - obs.x;
-          if (Math.abs(dxToObs) > 24) continue;
-          const dzToObs = ag.z - obs.z;
-          if (Math.abs(dzToObs) > 24) continue;
-          const dx = dxToObs;
+        // 4. Hard collision resolution against nearby trees, buildings, and landmarks.
+        for (const obs of nearbyObstacles(ag.x, ag.z, 10)) {
+          const dx = ag.x - obs.x;
           const dz = ag.z - obs.z;
           const dist = Math.hypot(dx, dz);
           const minDist = obs.r + 0.72;
@@ -1624,8 +1659,9 @@
             const nz = dist > 0.001 ? dz / dist : 0;
             ag.x = obs.x + nx * minDist;
             ag.z = obs.z + nz * minDist;
-            // Nudge heading tangentially so it glides around cleanly
-            ag.heading = normalizeAngle(ag.heading + 0.45 * dt * 10);
+            // Choose a consistent tangent around the obstacle instead of always turning one way.
+            const headingCross = Math.sin(ag.heading) * (obs.z - ag.z) - Math.cos(ag.heading) * (obs.x - ag.x);
+            ag.heading = normalizeAngle(ag.heading + (headingCross >= 0 ? -1 : 1) * Math.min(0.18, dt * 2.8));
           }
         }
 
@@ -1686,6 +1722,7 @@
         const rawDt = Math.min(0.05, (now - lastTime) / 1000);
         const dt = rawDt * state.simSpeed;
         lastTime = now;
+        if (now - obstacleGridBuiltAt > 1000) rebuildObstacleGrid(now);
 
         const beacon = rimaruGroup.getObjectByName('rimaruBeacon');
         if (beacon) {
@@ -1922,7 +1959,7 @@
                   addNote('move', `${ag.name} recharged to 100% energy at ${useRimaru ? 'Rimaru Plaza' : 'home tower'}.`);
                 }
               } else {
-                steerAndMoveForward(ag, Math.atan2(dx, dz), ag.speed * state.agentSpeedMult * 1.15, dt, true);
+                steerAndMoveForward(ag, Math.atan2(dx, dz), ag.speed * state.agentSpeedMult * 1.15, dt, true, dist);
               }
             } else if (ag.mind.state === 'EXPLORING') {
               // Forward-only Manual WASD / Arrow steering (A/D turns, W moves forward, S turns around smoothly)
@@ -1968,12 +2005,13 @@
 
               const dx = goalX - ag.x;
               const dz = goalZ - ag.z;
+              const goalDist = Math.hypot(dx, dz);
               const dist = Math.hypot(ag.targetX - ag.x, ag.targetZ - ag.z);
 
               if (dist < 2.4) {
                 pickNewTarget(ag);
               } else {
-                steerAndMoveForward(ag, Math.atan2(dx, dz), ag.speed * state.agentSpeedMult, dt, true);
+                steerAndMoveForward(ag, Math.atan2(dx, dz), ag.speed * state.agentSpeedMult, dt, true, goalDist);
                 if (ag.energy < 20) {
                   ag.mind.state = 'RECHARGING';
                   showThought(ag, 'Low energy! Heading to recharge...', 'normal');
