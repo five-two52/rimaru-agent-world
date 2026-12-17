@@ -131,6 +131,11 @@
         roomSaveMeta: null,
         roomSaveConflict: false,
         remoteAgentStates: new Map(),
+        pollLive: false,
+        pollTimer: null,
+        pollSeenChat: new Set(),
+        pollInFlight: false,
+        lastPresencePublish: 0,
         roads: [],
         roadNodes: [{ x: 0, z: 0 }],
         trees: [],
@@ -4184,8 +4189,9 @@
 
       function updatePresenceUi(users) {
         const names = users.map(user => user.name).filter(Boolean);
+        const live = state.pollLive ? ' · live' : '';
         setPresenceLabel(
-          users.length === 1 ? '1 online' : `${users.length} online`,
+          `${users.length === 1 ? '1 online' : `${users.length} online`}${live}`,
           names.length ? `In room ${state.roomId}: ${names.join(', ')}` : `Room ${state.roomId}`
         );
         if (shareModalOpen) renderShareModal();
@@ -4223,42 +4229,50 @@
       }
 
       let lastViewBroadcast = 0;
+      function publishViewState(payload) {
+        fetch(`/api/room/${encodeURIComponent(state.roomId)}/agents`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ agents: [payload] })
+        }).catch(() => {});
+      }
       function broadcastViewState(now) {
         const socket = state.multiplayerSocket;
-        if (!socket || !socket.connected || now - lastViewBroadcast < 700) return;
+        const socketLive = !!(socket && socket.connected);
+        if (!socketLive && !state.pollLive) return;
+        if (now - lastViewBroadcast < 700) return;
         lastViewBroadcast = now;
         const followed = state.agents.find(candidate => candidate.id === state.followedAgentId);
-        socket.emit('agent-movement', {
-          roomId: state.roomId,
+        const payload = {
           agentId: `view-${state.userId}`,
+          userId: state.userId,
           x: followed ? followed.x : camera.position.x,
           z: followed ? followed.z : camera.position.z,
           heading: followed ? followed.heading : 0,
           goal: followed ? followed.name : 'observing'
-        });
-      }
-
-      function markSharedSaveMode(title) {
-        state.roomRealtime = false;
-        setPresenceLabel('Shared save', title || 'Live presence is off on this host. Share Room links open this room\'s shared world save.');
-        if (shareModalOpen) renderShareModal();
+        };
+        if (socketLive) {
+          socket.emit('agent-movement', { roomId: state.roomId, ...payload });
+        } else {
+          publishViewState(payload);
+        }
       }
 
       function connectMultiplayerRoom() {
         if (!window.io) {
-          markSharedSaveMode('Live sync needs the Flask server. Share Room links still open this room\'s shared world save.');
+          startPollingRoom();
           return;
         }
         fetch('/api/status', { cache: 'no-store' })
           .then(response => response.ok ? response.json() : null)
           .then(status => {
             if (status && status.realtime === false) {
-              markSharedSaveMode('Live presence is off on serverless hosting. Share Room links open the same shared world save.');
+              startPollingRoom();
               return;
             }
             openMultiplayerSocket();
           })
-          .catch(() => openMultiplayerSocket());
+          .catch(() => startPollingRoom());
       }
 
       function openMultiplayerSocket() {
@@ -4268,6 +4282,7 @@
 
         socket.on('connect', () => {
           reportedFailure = false;
+          stopPollingRoom();
           state.multiplayerEnabled = true;
           state.roomRealtime = true;
           if (shareModalOpen) renderShareModal();
@@ -4287,7 +4302,7 @@
           state.roomRealtime = false;
           if (reportedFailure) return;
           reportedFailure = true;
-          setPresenceLabel('Shared save', 'Live sync unavailable; Share Room links still open this room\'s shared world save.');
+          startPollingRoom();
           if (shareModalOpen) renderShareModal();
         });
 
@@ -4314,6 +4329,64 @@
         });
 
         socket.on('room-error', payload => showToast(payload?.error || 'Room error'));
+      }
+
+      function publishPresence() {
+        state.lastPresencePublish = performance.now();
+        fetch(`/api/room/${encodeURIComponent(state.roomId)}/presence`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            userId: state.userId,
+            name: localStorage.getItem('rimaru_player_name') || 'Explorer'
+          })
+        }).catch(() => {});
+      }
+
+      async function pollLiveRoom() {
+        if (state.pollInFlight) return;
+        state.pollInFlight = true;
+        try {
+          const response = await fetch(`/api/room/${encodeURIComponent(state.roomId)}/live`, { cache: 'no-store' });
+          if (!response.ok) return;
+          const live = await response.json();
+          if (!live || live.roomId !== state.roomId) return;
+          state.roomUsers = Array.isArray(live.users) ? live.users : [];
+          updatePresenceUi(state.roomUsers);
+          (live.agentStates || []).forEach(applyRemoteAgentState);
+          for (const message of live.chat || []) {
+            if (!message || message.userId === state.userId) continue;
+            if (state.pollSeenChat.has(message.id)) continue;
+            state.pollSeenChat.add(message.id);
+            appendAgentChat('agent', message.message, message.name);
+          }
+          if (state.pollSeenChat.size > 300) state.pollSeenChat.clear();
+        } catch (_) {
+        } finally {
+          state.pollInFlight = false;
+        }
+      }
+
+      function startPollingRoom() {
+        if (state.pollTimer) return;
+        state.pollLive = true;
+        state.pollSeenChat = new Set();
+        setPresenceLabel('Live (polling)', 'Live presence and movement via the shared room store (about every 2.5s).');
+        if (shareModalOpen) renderShareModal();
+        publishPresence();
+        publishViewState(performance.now());
+        state.pollTimer = setInterval(() => {
+          if (document.visibilityState === 'hidden') return;
+          pollLiveRoom();
+          if (performance.now() - state.lastPresencePublish > 15000) publishPresence();
+        }, 2500);
+        pollLiveRoom();
+      }
+
+      function stopPollingRoom() {
+        if (state.pollTimer) clearInterval(state.pollTimer);
+        state.pollTimer = null;
+        state.pollLive = false;
       }
 
       function appendAgentChat(role, text, label) {
@@ -4394,8 +4467,20 @@
         agentChatInput.value = '';
         agentChatTarget.textContent = `Talking to ${agent.name}`;
 
-        if (chatMode === 'group' && state.multiplayerSocket?.connected) {
-          state.multiplayerSocket.emit('room-chat', { roomId: state.roomId, message: text });
+        if (chatMode === 'group') {
+          if (state.multiplayerSocket?.connected) {
+            state.multiplayerSocket.emit('room-chat', { roomId: state.roomId, message: text });
+          } else if (state.pollLive) {
+            fetch(`/api/room/${encodeURIComponent(state.roomId)}/chat`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                userId: state.userId,
+                name: localStorage.getItem('rimaru_player_name') || 'Explorer',
+                message: text
+              })
+            }).catch(() => {});
+          }
         }
 
         const commandReply = applyChatCommand(agent, text);
@@ -4694,6 +4779,9 @@
           if (connected) {
             text = 'Live room · real-time presence, room chat and shared world save';
             cls = 'mt-0.5 text-[10px] text-emerald-300';
+          } else if (state.pollLive) {
+            text = 'Live room (polling) · presence, movement and chat via the shared room store (about every 2.5s)';
+            cls = 'mt-0.5 text-[10px] text-emerald-300';
           } else if (state.roomRealtime === false) {
             text = 'Shared save mode · friends with this link load the same world save; live presence needs the Flask server';
             cls = 'mt-0.5 text-[10px] text-amber-300';
@@ -4715,23 +4803,32 @@
         if (playersEl) {
           const connected = state.multiplayerSocket?.connected && state.multiplayerEnabled;
           const users = state.roomUsers || [];
-          if (playersCount) playersCount.textContent = connected ? `People in this room (${users.length})` : 'Live presence';
-          if (!connected) {
+          if (playersCount) {
+            playersCount.textContent = connected
+              ? `People in this room (${users.length})`
+              : (state.pollLive ? `Live presence — polling (${users.length})` : 'Live presence');
+          }
+          const usersHtml = users.length
+            ? users.map(user => {
+                const isYou = user.userId === state.userId;
+                return `<div class="flex items-center justify-between gap-2 rounded-lg bg-slate-950/50 px-2 py-1">
+                  <span class="truncate text-[10px] text-slate-200">${escapeHtml(user.name || 'Explorer')}${isYou ? ' <span class="text-[9px] font-semibold text-cyan-300">(you)</span>' : ''}</span>
+                  <span class="flex items-center gap-1 text-[9px] text-emerald-300"><span class="inline-block h-1.5 w-1.5 rounded-full bg-emerald-400"></span>online</span>
+                </div>`;
+              }).join('')
+            : '';
+          if (connected) {
+            playersEl.innerHTML = users.length
+              ? usersHtml
+              : '<div class="rounded-lg bg-slate-950/50 px-2 py-1.5 text-[10px] text-slate-500">You are the only one here right now — share the link to invite friends.</div>';
+          } else if (state.pollLive) {
+            playersEl.innerHTML = usersHtml || '<div class="rounded-lg bg-slate-950/50 px-2 py-1.5 text-[10px] text-slate-500">Waiting for the first live check-in…</div>';
+          } else {
             playersEl.innerHTML = `<div class="rounded-lg bg-slate-950/50 px-2 py-1.5 text-[10px] leading-relaxed text-slate-500">${
               state.roomRealtime === false
                 ? 'This host runs without live sockets. Friends who open your link still load the same shared world save.'
                 : 'Waiting for the live room connection…'
             }</div>`;
-          } else if (!users.length) {
-            playersEl.innerHTML = '<div class="rounded-lg bg-slate-950/50 px-2 py-1.5 text-[10px] text-slate-500">You are the only one here right now — share the link to invite friends.</div>';
-          } else {
-            playersEl.innerHTML = users.map(user => {
-              const isYou = user.userId === state.userId;
-              return `<div class="flex items-center justify-between gap-2 rounded-lg bg-slate-950/50 px-2 py-1">
-                <span class="truncate text-[10px] text-slate-200">${escapeHtml(user.name || 'Explorer')}${isYou ? ' <span class="text-[9px] font-semibold text-cyan-300">(you)</span>' : ''}</span>
-                <span class="flex items-center gap-1 text-[9px] text-emerald-300"><span class="inline-block h-1.5 w-1.5 rounded-full bg-emerald-400"></span>online</span>
-              </div>`;
-            }).join('');
           }
         }
 
@@ -4844,6 +4941,9 @@
         if (state.multiplayerSocket?.connected) {
           state.multiplayerSocket.emit('join-room', { roomId: state.roomId, userId: state.userId, name });
           showToast(`Display name set to ${name}`);
+        } else if (state.pollLive) {
+          publishPresence();
+          showToast(`Display name saved: ${name}`);
         } else {
           showToast(`Display name saved: ${name}`);
         }

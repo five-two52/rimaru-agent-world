@@ -277,6 +277,77 @@ def api_room_info(room_id):
     })
 
 
+@app.post("/api/room/<room_id>/presence")
+def api_room_presence(room_id):
+    if not ROOM_ID_RE.match(room_id):
+        return jsonify({"error": "Invalid room id"}), 400
+    payload = request.get_json(silent=True) or {}
+    user_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(payload.get("userId") or ""))[:80]
+    if not user_id:
+        return jsonify({"error": "userId is required"}), 400
+    name = _clean_name(payload.get("name"), "Explorer")
+    publish_presence(room_id, user_id, name)
+    return jsonify({"ok": True})
+
+
+@app.post("/api/room/<room_id>/agents")
+def api_room_agents(room_id):
+    if not ROOM_ID_RE.match(room_id):
+        return jsonify({"error": "Invalid room id"}), 400
+    payload = request.get_json(silent=True) or {}
+    entries = payload.get("agents") if isinstance(payload, dict) else payload
+    if not isinstance(entries, list):
+        entries = [payload] if isinstance(payload, dict) else []
+    published = 0
+    for entry in entries[:40]:
+        if not isinstance(entry, dict):
+            continue
+        agent_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(entry.get("agentId") or ""))[:80]
+        user_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(entry.get("userId") or ""))[:80] or "anon"
+        if not agent_id:
+            continue
+        try:
+            x = max(-400.0, min(400.0, float(entry.get("x", 0))))
+            z = max(-400.0, min(400.0, float(entry.get("z", 0))))
+            heading = max(-6.2832, min(6.2832, float(entry.get("heading", 0) or 0)))
+        except (TypeError, ValueError):
+            continue
+        publish_agent_state(room_id, agent_id, user_id, x, z, heading, entry.get("goal"))
+        published += 1
+    return jsonify({"ok": True, "count": published})
+
+
+@app.post("/api/room/<room_id>/chat")
+def api_room_chat(room_id):
+    if not ROOM_ID_RE.match(room_id):
+        return jsonify({"error": "Invalid room id"}), 400
+    payload = request.get_json(silent=True) or {}
+    user_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(payload.get("userId") or ""))[:80]
+    if not user_id:
+        return jsonify({"error": "userId is required"}), 400
+    name = _clean_name(payload.get("name"), "Explorer")
+    message = re.sub(r"[\x00-\x1f]", " ", str(payload.get("message", ""))).strip()[:500]
+    if not message:
+        return jsonify({"error": "Message is required"}), 400
+    if any(term in message.lower() for term in BLOCKED_CHAT_TERMS):
+        return jsonify({"error": "Message contains a blocked pattern"}), 400
+    now = time.time()
+    window = ROOM_CHAT_WINDOWS.setdefault(f"chat:{room_id}:{user_id}", [])
+    window[:] = [ts for ts in window if now - ts < 10]
+    if len(window) >= 8:
+        return jsonify({"error": "You are sending messages too quickly"}), 429
+    window.append(now)
+    publish_chat(room_id, user_id, name, message)
+    return jsonify({"ok": True})
+
+
+@app.get("/api/room/<room_id>/live")
+def api_room_live(room_id):
+    if not ROOM_ID_RE.match(room_id):
+        return jsonify({"error": "Invalid room id"}), 400
+    return jsonify(read_room_live(room_id))
+
+
 @app.get("/")
 def index():
     return render_template("index.html")
@@ -409,6 +480,131 @@ def save_postgres_snapshot(payload, save_id="default"):
                 (save_id, json.dumps(payload, ensure_ascii=False)),
             )
     return True
+
+
+def upstash_command(command, *args):
+    import requests
+    url, token = upstash_config()
+    if not url or not token:
+        return None
+    try:
+        payload = [command] + [a if isinstance(a, (int, float)) and not isinstance(a, bool) else str(a) for a in args]
+        response = requests.post(
+            url,
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            json=payload,
+            timeout=5,
+        )
+        if response.status_code != 200:
+            return None
+        body = response.json()
+        if "error" in body:
+            return None
+        return body.get("result")
+    except Exception:
+        return None
+
+
+def _ts(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def live_room_keys(room_id):
+    base = f"rimaru-live:{room_id}"
+    return f"{base}:presence", f"{base}:agents", f"{base}:chat"
+
+
+def publish_presence(room_id, user_id, name):
+    presence_key, _, _ = live_room_keys(room_id)
+    entry = json.dumps({"userId": user_id, "name": name, "lastSeen": time.time()}, separators=(",", ":"))
+    if upstash_command("HSET", presence_key, user_id, entry) is None:
+        return False
+    upstash_command("EXPIRE", presence_key, 120)
+    return True
+
+
+def publish_agent_state(room_id, agent_id, user_id, x, z, heading, goal):
+    _, agents_key, _ = live_room_keys(room_id)
+    entry = json.dumps({
+        "agentId": agent_id,
+        "userId": user_id,
+        "x": round(x, 3),
+        "z": round(z, 3),
+        "heading": round(heading, 3),
+        "goal": (goal or "")[:40],
+        "at": time.time(),
+    }, separators=(",", ":"))
+    if upstash_command("HSET", agents_key, agent_id, entry) is None:
+        return False
+    upstash_command("EXPIRE", agents_key, 40)
+    return True
+
+
+def publish_chat(room_id, user_id, name, message):
+    _, _, chat_key = live_room_keys(room_id)
+    entry = json.dumps({
+        "id": f"{int(time.time() * 1000)}-{user_id}-{os.urandom(4).hex()}",
+        "roomId": room_id,
+        "userId": user_id,
+        "name": name,
+        "message": message,
+        "at": time.time(),
+    }, separators=(",", ":"))
+    if upstash_command("LPUSH", chat_key, entry) is None:
+        return False
+    upstash_command("LTRIM", chat_key, 0, 199)
+    upstash_command("EXPIRE", chat_key, 600)
+    return True
+
+
+def read_room_live(room_id):
+    presence_key, agents_key, chat_key = live_room_keys(room_id)
+    now = time.time()
+    users = []
+    raw_presence = upstash_command("HGETALL", presence_key)
+    if isinstance(raw_presence, dict):
+        raw_presence = [item for pair in raw_presence.items() for item in pair]
+    if isinstance(raw_presence, list):
+        for index in range(0, len(raw_presence) - 1, 2):
+            try:
+                entry = json.loads(raw_presence[index + 1])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(entry, dict):
+                continue
+            if now - _ts(entry.get("lastSeen")) > 90:
+                continue
+            users.append({k: v for k, v in entry.items() if k != "lastSeen"})
+    agent_states = []
+    raw_agents = upstash_command("HGETALL", agents_key)
+    if isinstance(raw_agents, dict):
+        raw_agents = [item for pair in raw_agents.items() for item in pair]
+    if isinstance(raw_agents, list):
+        for index in range(0, len(raw_agents) - 1, 2):
+            try:
+                entry = json.loads(raw_agents[index + 1])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(entry, dict):
+                continue
+            if now - _ts(entry.get("at")) > 30:
+                continue
+            agent_states.append(entry)
+    chat = []
+    raw_chat = upstash_command("LRANGE", chat_key, 0, 199)
+    if isinstance(raw_chat, list):
+        for value in raw_chat:
+            try:
+                entry = json.loads(value)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(entry, dict):
+                chat.append(entry)
+        chat.reverse()
+    return {"roomId": room_id, "users": users, "agentStates": agent_states, "chat": chat}
 
 
 def snapshot_meta(payload):
