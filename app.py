@@ -22,6 +22,38 @@ except OSError:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
 SAVE_FILE = DATA_DIR / "rimaru-save.json"
 
+LAST_SAVE_STORAGE = {"backend": None, "saveId": None, "at": None}
+
+
+def configured_storage_backend():
+    url = os.getenv("KV_REST_API_URL", "").strip()
+    token = os.getenv("KV_REST_API_TOKEN", "").strip()
+    if url.startswith("http") and token:
+        return "upstash"
+    if (os.getenv("POSTGRES_URL") or os.getenv("DATABASE_URL", "")).strip():
+        return "postgres"
+    return "local"
+
+
+def storage_backend():
+    # Trust the last real save/load over configuration alone, so a broken
+    # Upstash/Postgres connection never shows as durable in the UI.
+    last = LAST_SAVE_STORAGE.get("backend")
+    if last in {"upstash", "postgres", "local"}:
+        return last
+    return configured_storage_backend()
+
+
+def record_storage(backend, save_id):
+    LAST_SAVE_STORAGE.update({"backend": backend, "saveId": save_id, "at": time.time()})
+
+
+def local_save_path(save_id):
+    safe = re.sub(r"[^a-zA-Z0-9_-]", "_", str(save_id))[:60].strip("_") or "default"
+    if safe == "default":
+        return SAVE_FILE
+    return DATA_DIR / f"rimaru-save-{safe}.json"
+
 
 import re
 import time
@@ -359,15 +391,24 @@ def api_save():
         return jsonify({"error": "Invalid save payload"}), 400
     try:
         import json
-        save_id = str(payload.get("saveId", "default"))[:80]
-        persisted = save_upstash_snapshot(payload, save_id)
-        if persisted:
-            return jsonify({"saved": True, "storage": "upstash", "saveId": save_id})
-        persisted = save_postgres_snapshot(payload, save_id)
-        if persisted:
-            return jsonify({"saved": True, "storage": "postgres", "saveId": save_id})
-        SAVE_FILE.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        return jsonify({"saved": True, "storage": "local", "path": str(SAVE_FILE), "saveId": save_id})
+        # The URL wins so room-scoped autosaves cannot collide on a body-level id.
+        save_id = str(request.args.get("saveId") or payload.get("saveId") or "default")[:80]
+        if save_upstash_snapshot(payload, save_id):
+            record_storage("upstash", save_id)
+            return jsonify({"saved": True, "storage": "upstash", "durable": True, "saveId": save_id})
+        if save_postgres_snapshot(payload, save_id):
+            record_storage("postgres", save_id)
+            return jsonify({"saved": True, "storage": "postgres", "durable": True, "saveId": save_id})
+        path = local_save_path(save_id)
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        record_storage("local", save_id)
+        return jsonify({
+            "saved": True,
+            "storage": "local",
+            "durable": False,
+            "path": str(path),
+            "saveId": save_id,
+        })
     except Exception as exc:
         return jsonify({"error": str(exc)}), 500
 
@@ -378,17 +419,45 @@ def api_load():
         save_id = str(request.args.get("saveId", "default"))[:80]
         upstash_payload = load_upstash_snapshot(save_id)
         if upstash_payload:
+            record_storage("upstash", save_id)
             return jsonify(upstash_payload)
         postgres_payload = load_postgres_snapshot(save_id)
         if postgres_payload:
+            record_storage("postgres", save_id)
             return jsonify(postgres_payload)
-        if not SAVE_FILE.exists():
+        path = local_save_path(save_id)
+        if not path.exists():
             return jsonify({"saved": False, "saveId": save_id}), 404
         import json
-        payload = json.loads(SAVE_FILE.read_text(encoding="utf-8"))
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        record_storage("local", save_id)
         return jsonify(payload)
     except Exception as exc:
         return jsonify({"error": str(exc)}), 500
+
+
+@app.get("/api/storage")
+def api_storage():
+    backend = storage_backend()
+    configured = configured_storage_backend()
+    durable = backend != "local"
+    if durable:
+        hint = f"Durable saves via {backend}"
+    else:
+        hint = (
+            "Saves currently use a temporary directory and can be lost on restart. "
+            "Set KV_REST_API_URL + KV_REST_API_TOKEN (Upstash) or POSTGRES_URL in your host's environment."
+        )
+        if configured != "local":
+            hint = f"{configured} is configured but the last save fell back to local storage. Check its credentials and connectivity."
+    return jsonify({
+        "backend": backend,
+        "configured": configured,
+        "durable": durable,
+        "serverless": bool(os.getenv("VERCEL")),
+        "lastSave": LAST_SAVE_STORAGE,
+        "hint": hint,
+    })
 
 
 CHAT_REQUESTS = {}

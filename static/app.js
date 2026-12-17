@@ -2760,6 +2760,52 @@
         return `I hear you. As a ${agent.role.name}, I am ${agent.mind.emotion || 'curious'} and currently ${agent.mind.goal?.toLower?agent.mind.goal.toLowerCase():'exploring'}.`;
       }
 
+      function updateStorageBadge(storage) {
+        const el = document.getElementById('storage-badge');
+        if (!el || !storage) return;
+        const backend = storage.backend || 'local';
+        const durable = storage.durable === undefined ? backend !== 'local' : Boolean(storage.durable);
+        const labels = { upstash: 'Saves: Upstash', postgres: 'Saves: Postgres', local: 'Saves: Ephemeral' };
+        el.textContent = labels[backend] || `Saves: ${backend}`;
+        el.title = storage.hint || (durable
+          ? `Durable saves via ${backend}`
+          : 'Saves are written to a temporary directory and may be lost on restart.');
+        el.classList.toggle('text-emerald-300', durable);
+        el.classList.toggle('border-emerald-500/30', durable);
+        el.classList.toggle('bg-emerald-500/10', durable);
+        el.classList.toggle('text-amber-300', !durable);
+        el.classList.toggle('border-amber-500/30', !durable);
+        el.classList.toggle('bg-amber-500/10', !durable);
+      }
+
+      async function refreshStorageStatus(announce) {
+        try {
+          const response = await fetch('/api/storage', { cache: 'no-store' });
+          if (!response.ok) return null;
+          const storage = await response.json();
+          updateStorageBadge(storage);
+          if (!storage.durable && announce !== false && !sessionStorage.getItem('rimaru_storage_warned')) {
+            sessionStorage.setItem('rimaru_storage_warned', '1');
+            showToast('Saves are ephemeral on this host');
+            addNote('world', 'Storage warning: saves use a temporary directory. Set KV_REST_API_URL + KV_REST_API_TOKEN (Upstash) or POSTGRES_URL for durable saves.');
+          }
+          return storage;
+        } catch (_) {
+          return null;
+        }
+      }
+
+      document.getElementById('storage-badge')?.addEventListener('click', () => {
+        refreshStorageStatus(false).then(storage => {
+          if (!storage) {
+            showToast('Storage status unavailable');
+            return;
+          }
+          const last = storage.lastSave?.backend ? ` Last save: ${storage.lastSave.backend}.` : '';
+          showToast(`Saves: ${storage.backend}${storage.durable ? ' (durable)' : ' (ephemeral)'}.${last}`);
+        });
+      });
+
       function setPresenceLabel(text, title) {
         const el = document.getElementById('room-presence');
         if (!el) return;
@@ -3354,12 +3400,16 @@
           localStorage.setItem(`rimaru_3d_world_save:${state.roomId}`, JSON.stringify(payload));
         } catch (_) {}
         try {
-          await fetch(`/api/save?saveId=${encodeURIComponent(state.roomId)}-auto`, {
+          const response = await fetch(`/api/save?saveId=${encodeURIComponent(state.roomId)}-auto`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ ...payload, saveId: 'auto' }),
+            body: JSON.stringify(payload),
             keepalive: true
           });
+          if (response.ok) {
+            const result = await response.json().catch(() => null);
+            if (result?.storage) updateStorageBadge({ backend: result.storage, durable: result.durable });
+          }
           if (showConfirmation) showToast('World autosaved');
         } catch (_) {
           if (showConfirmation) showToast('World saved locally');
@@ -3374,8 +3424,13 @@
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
-          }).catch(() => {});
-          showToast('Saved world state to browser + Docker storage');
+          })
+            .then(response => response.ok ? response.json() : null)
+            .then(result => {
+              if (result?.storage) updateStorageBadge({ backend: result.storage, durable: result.durable });
+            })
+            .catch(() => {});
+          showToast('Saved world state to browser + server storage');
           addNote('world', `Saved snapshot (${state.agents.length} agents, R=${state.worldRadius.toFixed(0)}m) to browser.`);
         } catch (_) {
           showToast('Browser storage unavailable in preview');
@@ -3874,6 +3929,7 @@
         startWorldAutosave();
         drawMinimap();
         connectMultiplayerRoom();
+        refreshStorageStatus();
         requestAnimationFrame(animate);
       });
     })();
