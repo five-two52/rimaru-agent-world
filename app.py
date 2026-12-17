@@ -1,3 +1,4 @@
+import json
 import os
 
 from dotenv import load_dotenv
@@ -259,10 +260,20 @@ def api_room_info(room_id):
     if not ROOM_ID_RE.match(room_id):
         return jsonify({"error": "Invalid room id"}), 400
     _prune_room(room_id)
+    save_meta = None
+    save_backend = None
+    try:
+        payload, save_backend = read_snapshot(f"{room_id}-auto")
+        save_meta = snapshot_meta(payload)
+    except Exception:
+        save_meta = None
     return jsonify({
         "roomId": room_id,
+        "realtime": not os.getenv("VERCEL"),
         "users": [{k: v for k, v in info.items() if k not in {"lastSeen", "sid"}} for info in ROOM_USERS.get(room_id, {}).values()],
         "agentStates": list(ROOM_AGENT_STATES.get(room_id, {}).values()),
+        "save": save_meta,
+        "saveBackend": save_backend,
     })
 
 
@@ -400,15 +411,80 @@ def save_postgres_snapshot(payload, save_id="default"):
     return True
 
 
+def snapshot_meta(payload):
+    """Small summary of a saved world for room listings and share panels."""
+    if not isinstance(payload, dict):
+        return None
+    world = payload.get("world") if isinstance(payload.get("world"), dict) else {}
+    agents = payload.get("agents") if isinstance(payload.get("agents"), list) else []
+    artifacts = world.get("artifacts") if isinstance(world.get("artifacts"), dict) else {}
+    work_stats = world.get("workStats") if isinstance(world.get("workStats"), dict) else {}
+    working = 0
+    for agent in agents:
+        if isinstance(agent, dict) and isinstance(agent.get("mind"), dict) and agent["mind"].get("state") == "WORKING":
+            working += 1
+    return {
+        "savedAt": payload.get("savedAt"),
+        "token": payload.get("saveToken") or payload.get("savedAt"),
+        "agents": len(agents),
+        "working": working,
+        "worldRadius": world.get("worldRadius"),
+        "tasks": int(work_stats.get("tasks") or 0),
+        "greetings": int(work_stats.get("greetings") or 0),
+        "research": len(artifacts.get("research") or []),
+        "code": len(artifacts.get("code") or []),
+    }
+
+
+def read_snapshot(save_id="default"):
+    """Return (payload, backend) for a saved world, or (None, None)."""
+    try:
+        payload = load_upstash_snapshot(save_id)
+        if payload:
+            return payload, "upstash"
+    except Exception:
+        pass
+    try:
+        payload = load_postgres_snapshot(save_id)
+        if payload:
+            return payload, "postgres"
+    except Exception:
+        pass
+    try:
+        path = local_save_path(save_id)
+        if path.exists():
+            return json.loads(path.read_text(encoding="utf-8")), "local"
+    except Exception:
+        pass
+    return None, None
+
+
 @app.post("/api/save")
 def api_save():
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
         return jsonify({"error": "Invalid save payload"}), 400
     try:
-        import json
         # The URL wins so room-scoped autosaves cannot collide on a body-level id.
         save_id = str(request.args.get("saveId") or payload.get("saveId") or "default")[:80]
+        # Optimistic concurrency for shared rooms: when the client supplies baseToken
+        # (even empty, meaning "I expect no save yet"), reject the write if someone
+        # else saved the room in the meantime, so autosaves never clobber a newer world.
+        if "baseToken" in request.args:
+            base_token = str(request.args.get("baseToken") or "").strip()[:120]
+            current, current_backend = read_snapshot(save_id)
+            if current is not None:
+                current_token = str(current.get("saveToken") or current.get("savedAt") or "")
+                if current_token and current_token != base_token:
+                    record_storage(current_backend or "local", save_id)
+                    return jsonify({
+                        "saved": False,
+                        "conflict": True,
+                        "saveId": save_id,
+                        "save": snapshot_meta(current),
+                        "storage": current_backend,
+                        "durable": current_backend != "local",
+                    }), 409
         if save_upstash_snapshot(payload, save_id):
             record_storage("upstash", save_id)
             return jsonify({"saved": True, "storage": "upstash", "durable": True, "saveId": save_id})
@@ -433,20 +509,11 @@ def api_save():
 def api_load():
     try:
         save_id = str(request.args.get("saveId", "default"))[:80]
-        upstash_payload = load_upstash_snapshot(save_id)
-        if upstash_payload:
-            record_storage("upstash", save_id)
-            return jsonify(upstash_payload)
-        postgres_payload = load_postgres_snapshot(save_id)
-        if postgres_payload:
-            record_storage("postgres", save_id)
-            return jsonify(postgres_payload)
-        path = local_save_path(save_id)
-        if not path.exists():
+        payload, backend = read_snapshot(save_id)
+        if payload is None:
             return jsonify({"saved": False, "saveId": save_id}), 404
-        import json
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        record_storage("local", save_id)
+        if backend:
+            record_storage(backend, save_id)
         return jsonify(payload)
     except Exception as exc:
         return jsonify({"error": str(exc)}), 500

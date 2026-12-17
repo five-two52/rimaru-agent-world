@@ -124,6 +124,10 @@
         workPanelVisible: false,
         multiplayerSocket: null,
         roomUsers: [],
+        roomRealtime: null,
+        roomSaveToken: null,
+        roomSaveMeta: null,
+        roomSaveConflict: false,
         remoteAgentStates: new Map(),
         roads: [],
         roadNodes: [{ x: 0, z: 0 }],
@@ -3570,6 +3574,10 @@
         });
       });
 
+      let shareModalOpen = false;
+      let sharePollTimer = null;
+      let shareInfoInFlight = false;
+
       function setPresenceLabel(text, title) {
         const el = document.getElementById('room-presence');
         if (!el) return;
@@ -3583,6 +3591,7 @@
           users.length === 1 ? '1 online' : `${users.length} online`,
           names.length ? `In room ${state.roomId}: ${names.join(', ')}` : `Room ${state.roomId}`
         );
+        if (shareModalOpen) renderShareModal();
       }
 
       function getRemoteGhost(agentId, name) {
@@ -3632,16 +3641,22 @@
         });
       }
 
+      function markSharedSaveMode(title) {
+        state.roomRealtime = false;
+        setPresenceLabel('Shared save', title || 'Live presence is off on this host. Share Room links open this room\'s shared world save.');
+        if (shareModalOpen) renderShareModal();
+      }
+
       function connectMultiplayerRoom() {
         if (!window.io) {
-          setPresenceLabel('Single-player', 'Live sync needs the Flask server (Docker or Render).');
+          markSharedSaveMode('Live sync needs the Flask server. Share Room links still open this room\'s shared world save.');
           return;
         }
         fetch('/api/status', { cache: 'no-store' })
           .then(response => response.ok ? response.json() : null)
           .then(status => {
             if (status && status.realtime === false) {
-              setPresenceLabel('Single-player', 'Live sync is disabled on serverless hosting. Run the Flask server for multiplayer.');
+              markSharedSaveMode('Live presence is off on serverless hosting. Share Room links open the same shared world save.');
               return;
             }
             openMultiplayerSocket();
@@ -3657,6 +3672,8 @@
         socket.on('connect', () => {
           reportedFailure = false;
           state.multiplayerEnabled = true;
+          state.roomRealtime = true;
+          if (shareModalOpen) renderShareModal();
           socket.emit('join-room', {
             roomId: state.roomId,
             userId: state.userId,
@@ -3670,9 +3687,11 @@
 
         socket.on('connect_error', () => {
           state.multiplayerEnabled = false;
+          state.roomRealtime = false;
           if (reportedFailure) return;
           reportedFailure = true;
-          setPresenceLabel('Single-player', 'Live sync unavailable; the world still runs locally.');
+          setPresenceLabel('Shared save', 'Live sync unavailable; Share Room links still open this room\'s shared world save.');
+          if (shareModalOpen) renderShareModal();
         });
 
         socket.on('disconnect', () => {
@@ -3982,14 +4001,347 @@
         updateCamBanner(null);
       });
 
-      document.getElementById('btn-share-room')?.addEventListener('click', async () => {
-        const roomUrl = window.location.href;
+      // ==========================================
+      // Share Room panel: links, invites, presence, shared-save status & joining
+      // ==========================================
+      function buildRoomShareUrl(roomId = state.roomId) {
+        const url = new URL(window.location.href);
+        url.search = '';
+        url.hash = '';
+        url.searchParams.set('room', roomId);
+        return url.toString();
+      }
+
+      async function copyTextToClipboard(text) {
         try {
-          await navigator.clipboard.writeText(roomUrl);
-          showToast(`Room ${state.roomId} link copied`);
+          if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(text);
+            return true;
+          }
+        } catch (_) {}
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          ta.setAttribute('readonly', '');
+          ta.style.position = 'fixed';
+          ta.style.top = '-1000px';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.focus();
+          ta.select();
+          ta.setSelectionRange(0, text.length);
+          const ok = document.execCommand('copy');
+          ta.remove();
+          return ok;
         } catch (_) {
-          showToast(`Room ID: ${state.roomId}`);
+          return false;
         }
+      }
+
+      function parseRoomIdInput(value) {
+        const raw = String(value || '').trim();
+        if (!raw) return '';
+        if (/^[a-zA-Z0-9_-]{3,40}$/.test(raw)) return raw;
+        try {
+          const candidate = new URL(raw, window.location.origin);
+          const room = candidate.searchParams.get('room');
+          if (room && /^[a-zA-Z0-9_-]{3,40}$/.test(room)) return room;
+        } catch (_) {}
+        return '';
+      }
+
+      function metaFromWorldPayload(payload) {
+        if (!payload?.world) return null;
+        const artifacts = payload.world.artifacts || {};
+        const workStats = payload.world.workStats || {};
+        const agents = Array.isArray(payload.agents) ? payload.agents : [];
+        return {
+          savedAt: payload.savedAt || null,
+          token: payload.saveToken || payload.savedAt || null,
+          agents: agents.length,
+          working: agents.filter(a => a?.mind?.state === 'WORKING').length,
+          worldRadius: payload.world.worldRadius,
+          tasks: Number(workStats.tasks) || 0,
+          greetings: Number(workStats.greetings) || 0,
+          research: Array.isArray(artifacts.research) ? artifacts.research.length : 0,
+          code: Array.isArray(artifacts.code) ? artifacts.code.length : 0
+        };
+      }
+
+      function roomSaveTokenOf(payload) {
+        return payload?.saveToken || payload?.savedAt || null;
+      }
+
+      function hasNewerRoomSave() {
+        const meta = state.roomSaveMeta;
+        if (!meta) return false;
+        const token = meta.token || meta.savedAt;
+        if (!token) return false;
+        return token !== state.roomSaveToken;
+      }
+
+      function renderShareModal() {
+        if (!shareModalOpen) return;
+        const linkInput = document.getElementById('share-room-link');
+        if (linkInput) linkInput.value = buildRoomShareUrl();
+        const idEl = document.getElementById('share-room-id');
+        if (idEl) idEl.textContent = state.roomId;
+
+        const statusEl = document.getElementById('share-room-status');
+        if (statusEl) {
+          const connected = state.multiplayerSocket?.connected && state.multiplayerEnabled;
+          let text = 'Connecting to the room…';
+          let cls = 'mt-0.5 text-[10px] text-slate-400';
+          if (connected) {
+            text = 'Live room · real-time presence, room chat and shared world save';
+            cls = 'mt-0.5 text-[10px] text-emerald-300';
+          } else if (state.roomRealtime === false) {
+            text = 'Shared save mode · friends with this link load the same world save; live presence needs the Flask server';
+            cls = 'mt-0.5 text-[10px] text-amber-300';
+          } else if (state.multiplayerSocket && !state.multiplayerEnabled) {
+            text = 'Reconnecting · sharing still works through this room\'s shared save';
+            cls = 'mt-0.5 text-[10px] text-amber-300';
+          }
+          statusEl.textContent = text;
+          statusEl.className = cls;
+        }
+
+        const nameInput = document.getElementById('share-player-name');
+        if (nameInput && document.activeElement !== nameInput) {
+          nameInput.value = localStorage.getItem('rimaru_player_name') || 'Explorer';
+        }
+
+        const playersEl = document.getElementById('share-online-list');
+        const playersCount = document.getElementById('share-room-players-count');
+        if (playersEl) {
+          const connected = state.multiplayerSocket?.connected && state.multiplayerEnabled;
+          const users = state.roomUsers || [];
+          if (playersCount) playersCount.textContent = connected ? `People in this room (${users.length})` : 'Live presence';
+          if (!connected) {
+            playersEl.innerHTML = `<div class="rounded-lg bg-slate-950/50 px-2 py-1.5 text-[10px] leading-relaxed text-slate-500">${
+              state.roomRealtime === false
+                ? 'This host runs without live sockets. Friends who open your link still load the same shared world save.'
+                : 'Waiting for the live room connection…'
+            }</div>`;
+          } else if (!users.length) {
+            playersEl.innerHTML = '<div class="rounded-lg bg-slate-950/50 px-2 py-1.5 text-[10px] text-slate-500">You are the only one here right now — share the link to invite friends.</div>';
+          } else {
+            playersEl.innerHTML = users.map(user => {
+              const isYou = user.userId === state.userId;
+              return `<div class="flex items-center justify-between gap-2 rounded-lg bg-slate-950/50 px-2 py-1">
+                <span class="truncate text-[10px] text-slate-200">${escapeHtml(user.name || 'Explorer')}${isYou ? ' <span class="text-[9px] font-semibold text-cyan-300">(you)</span>' : ''}</span>
+                <span class="flex items-center gap-1 text-[9px] text-emerald-300"><span class="inline-block h-1.5 w-1.5 rounded-full bg-emerald-400"></span>online</span>
+              </div>`;
+            }).join('');
+          }
+        }
+
+        const meta = state.roomSaveMeta;
+        const badge = document.getElementById('share-save-badge');
+        const info = document.getElementById('share-save-info');
+        const refreshBtn = document.getElementById('btn-refresh-shared-world');
+        const hint = document.getElementById('share-save-hint');
+        const newer = hasNewerRoomSave();
+        if (badge) {
+          if (!meta) {
+            badge.textContent = 'No save yet';
+            badge.className = 'rounded-md border border-slate-600/50 bg-slate-800/60 px-1.5 py-0.5 text-[9px] font-semibold text-slate-300';
+          } else if (newer) {
+            badge.textContent = 'Newer save available';
+            badge.className = 'rounded-md border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-amber-300';
+          } else {
+            badge.textContent = 'Up to date';
+            badge.className = 'rounded-md border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-300';
+          }
+        }
+        if (info) {
+          if (!meta) {
+            info.textContent = 'No shared save exists for this room yet. It will be created automatically as the world runs (autosaves every 25s).';
+          } else {
+            const when = meta.savedAt ? new Date(meta.savedAt).toLocaleString() : 'unknown time';
+            const via = meta.backend ? ` via ${escapeHtml(String(meta.backend))}` : '';
+            info.innerHTML = `Last saved <strong class="text-slate-300">${escapeHtml(when)}</strong>${via}<br>${meta.agents} agents · ${meta.working} working · ${meta.tasks} tasks · ${meta.research} research · ${meta.code} code`;
+          }
+        }
+        if (refreshBtn) {
+          refreshBtn.disabled = !meta;
+          refreshBtn.textContent = newer ? 'Load Newer Shared Save' : 'Load Latest Shared Save';
+          refreshBtn.className = (newer
+            ? 'flex-1 rounded-lg bg-amber-500/35 hover:bg-amber-500/50 px-2.5 py-1.5 text-[10px] font-semibold text-amber-100 transition cursor-pointer disabled:opacity-40 disabled:cursor-default'
+            : 'flex-1 rounded-lg bg-slate-700/70 hover:bg-slate-600 px-2.5 py-1.5 text-[10px] font-semibold text-slate-200 transition cursor-pointer disabled:opacity-40 disabled:cursor-default');
+        }
+        const overwriteBtn = document.getElementById('btn-overwrite-shared-world');
+        if (overwriteBtn) {
+          overwriteBtn.classList.toggle('hidden', !(meta && newer));
+          overwriteBtn.disabled = !(meta && newer);
+        }
+        if (hint) {
+          hint.textContent = newer
+            ? `Someone saved this shared room more recently${state.roomSaveConflict ? ' — your autosave is paused' : ''}. Load their save to sync up, or Overwrite to replace it with your current world.`
+            : 'Everyone who opens the room link loads this shared world save. Autosave runs every 25s while a player is in the room.';
+        }
+      }
+
+      async function refreshRoomInfo() {
+        if (shareInfoInFlight) return null;
+        shareInfoInFlight = true;
+        try {
+          const response = await fetch(`/api/room/${encodeURIComponent(state.roomId)}`, { cache: 'no-store' });
+          if (!response.ok) return null;
+          const info = await response.json();
+          if (info.roomId !== state.roomId) return null;
+          if (info.realtime === false) state.roomRealtime = false;
+          state.roomSaveMeta = info.save ? { ...info.save, backend: info.saveBackend || undefined } : null;
+          const metaToken = info.save?.token || info.save?.savedAt || '';
+          if (!info.save || metaToken === state.roomSaveToken) state.roomSaveConflict = false;
+          renderShareModal();
+          return info;
+        } catch (_) {
+          return null;
+        } finally {
+          shareInfoInFlight = false;
+        }
+      }
+
+      function openShareRoomModal() {
+        shareModalOpen = true;
+        const modal = document.getElementById('share-room-modal');
+        if (!modal) return;
+        modal.classList.remove('hidden');
+        modal.classList.add('flex');
+        renderShareModal();
+        refreshRoomInfo();
+        clearInterval(sharePollTimer);
+        sharePollTimer = setInterval(() => {
+          if (shareModalOpen && document.visibilityState === 'visible') refreshRoomInfo();
+        }, 15000);
+      }
+
+      function closeShareRoomModal() {
+        shareModalOpen = false;
+        const modal = document.getElementById('share-room-modal');
+        if (modal) {
+          modal.classList.add('hidden');
+          modal.classList.remove('flex');
+        }
+        clearInterval(sharePollTimer);
+        sharePollTimer = null;
+      }
+
+      function navigateToRoom(roomId) {
+        const url = new URL(window.location.href);
+        url.search = '';
+        url.hash = '';
+        url.searchParams.set('room', roomId);
+        window.location.href = url.toString();
+      }
+
+      function savePlayerName() {
+        const input = document.getElementById('share-player-name');
+        const raw = String(input?.value || '').replace(/[<>\x00-\x1f]/g, '').trim().slice(0, 32);
+        const name = raw || 'Explorer';
+        localStorage.setItem('rimaru_player_name', name);
+        if (input) input.value = name;
+        if (state.multiplayerSocket?.connected) {
+          state.multiplayerSocket.emit('join-room', { roomId: state.roomId, userId: state.userId, name });
+          showToast(`Display name set to ${name}`);
+        } else {
+          showToast(`Display name saved: ${name}`);
+        }
+        renderShareModal();
+      }
+
+      document.getElementById('btn-share-room')?.addEventListener('click', async () => {
+        openShareRoomModal();
+        const copied = await copyTextToClipboard(buildRoomShareUrl());
+        showToast(copied ? `Room ${state.roomId} link copied` : `Room ${state.roomId} — use Copy Link in the share panel`);
+      });
+
+      document.getElementById('room-presence')?.addEventListener('click', openShareRoomModal);
+      document.getElementById('btn-close-share-room')?.addEventListener('click', closeShareRoomModal);
+      document.getElementById('share-room-modal')?.addEventListener('click', (event) => {
+        if (event.target?.id === 'share-room-modal') closeShareRoomModal();
+      });
+      document.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape' && shareModalOpen) closeShareRoomModal();
+      });
+
+      document.getElementById('btn-copy-room-link')?.addEventListener('click', async () => {
+        const link = buildRoomShareUrl();
+        const copied = await copyTextToClipboard(link);
+        if (copied) showToast('Room link copied');
+        else {
+          document.getElementById('share-room-link')?.select();
+          showToast('Press Ctrl+C to copy the selected link');
+        }
+      });
+
+      document.getElementById('btn-copy-room-id')?.addEventListener('click', async () => {
+        const copied = await copyTextToClipboard(state.roomId);
+        showToast(copied ? 'Room ID copied' : `Room ID: ${state.roomId}`);
+      });
+
+      document.getElementById('btn-copy-room-invite')?.addEventListener('click', async () => {
+        const invite = `Join my Rimaru world! ${buildRoomShareUrl()}`;
+        const copied = await copyTextToClipboard(invite);
+        showToast(copied ? 'Invite text copied' : 'Clipboard unavailable — use Copy Link instead');
+      });
+
+      document.getElementById('btn-save-player-name')?.addEventListener('click', savePlayerName);
+      document.getElementById('share-player-name')?.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          savePlayerName();
+        }
+      });
+
+      document.getElementById('btn-refresh-shared-world')?.addEventListener('click', () => {
+        if (!state.roomSaveMeta) {
+          showToast('No shared save exists for this room yet');
+          return;
+        }
+        // Skip our own unload/visibility autosave so it cannot overwrite the newer shared save we are loading.
+        skipNextServerSave = true;
+        showToast('Loading latest shared save…');
+        window.location.reload();
+      });
+
+      document.getElementById('btn-overwrite-shared-world')?.addEventListener('click', async () => {
+        const meta = state.roomSaveMeta;
+        if (!meta) return;
+        const when = meta.savedAt ? new Date(meta.savedAt).toLocaleString() : 'a newer save';
+        if (!window.confirm(`Overwrite the shared save from ${when} with your current world?`)) return;
+        // Adopt the latest server token as our save base, then write immediately.
+        state.roomSaveToken = meta.token || meta.savedAt || '';
+        state.roomSaveConflict = false;
+        await persistWorldSave(true);
+        renderShareModal();
+      });
+
+      document.getElementById('btn-join-room')?.addEventListener('click', () => {
+        const input = document.getElementById('share-join-input');
+        const roomId = parseRoomIdInput(input?.value);
+        if (!roomId) {
+          showToast('Enter a valid room ID or room link');
+          return;
+        }
+        if (roomId === state.roomId) {
+          showToast('You are already in this room');
+          return;
+        }
+        navigateToRoom(roomId);
+      });
+      document.getElementById('share-join-input')?.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          document.getElementById('btn-join-room')?.click();
+        }
+      });
+
+      document.getElementById('btn-new-room')?.addEventListener('click', () => {
+        let roomId = 'world-' + Math.random().toString(36).slice(2, 8);
+        while (roomId === state.roomId) roomId = 'world-' + Math.random().toString(36).slice(2, 8);
+        navigateToRoom(roomId);
       });
 
       document.getElementById('btn-toggle-panel').addEventListener('click', () => {
@@ -4099,10 +4451,13 @@
         showToast(`Weather: ${state.weather}`);
       });
 
+      let skipNextServerSave = false;
+
       function buildWorldSavePayload() {
         return {
           version: 1,
           savedAt: new Date().toISOString(),
+          saveToken: Math.random().toString(36).slice(2, 10) + '-' + Date.now().toString(36),
           world: {
             roomId: state.roomId,
             worldRadius: state.worldRadius,
@@ -4164,12 +4519,19 @@
       }
 
       async function persistWorldSave(showConfirmation = false) {
+        if (skipNextServerSave) return;
         const payload = buildWorldSavePayload();
         let body = '';
         try {
           body = JSON.stringify(payload);
           localStorage.setItem(`rimaru_3d_world_save:${state.roomId}`, body);
         } catch (_) {}
+        // A newer shared save was detected: stop pushing to the server until the
+        // player loads it or explicitly chooses to overwrite it from the share panel.
+        if (state.roomSaveConflict) {
+          if (showConfirmation) showToast('Autosave paused: a newer shared save exists');
+          return;
+        }
         try {
           // Browsers reject keepalive requests whose body exceeds ~64 KB, so only use it for small payloads.
           const requestInit = {
@@ -4178,10 +4540,25 @@
             body
           };
           if (body.length < 60000) requestInit.keepalive = true;
-          const response = await fetch(`/api/save?saveId=${encodeURIComponent(state.roomId)}-auto`, requestInit);
+          const baseToken = encodeURIComponent(state.roomSaveToken || '');
+          const response = await fetch(`/api/save?saveId=${encodeURIComponent(state.roomId)}-auto&baseToken=${baseToken}`, requestInit);
+          if (response.status === 409) {
+            const conflict = await response.json().catch(() => null);
+            state.roomSaveConflict = true;
+            if (conflict?.save) {
+              state.roomSaveMeta = { ...conflict.save, backend: conflict.storage || undefined };
+            }
+            renderShareModal();
+            showToast('Newer shared save exists — autosave paused. Open Share Room to load or overwrite.');
+            return;
+          }
           if (response.ok) {
             const result = await response.json().catch(() => null);
             if (result?.storage) updateStorageBadge({ backend: result.storage, durable: result.durable });
+            state.roomSaveConflict = false;
+            state.roomSaveToken = roomSaveTokenOf(payload);
+            state.roomSaveMeta = metaFromWorldPayload(payload);
+            if (shareModalOpen) renderShareModal();
           }
           if (showConfirmation) showToast('World autosaved');
         } catch (_) {
@@ -4228,9 +4605,10 @@
           localStorage.setItem(`rimaru_3d_world_save:${state.roomId}`, serialized);
         } catch (_) {}
         // sendBeacon enforces a ~64 KB limit too; larger worlds rely on the localStorage copy on unload.
-        if (serialized && serialized.length < 60000) {
+        if (!skipNextServerSave && serialized && serialized.length < 60000) {
           try {
-            navigator.sendBeacon(`/api/save?saveId=${encodeURIComponent(state.roomId)}-auto`, new Blob([JSON.stringify({ ...payload, saveId: `${state.roomId}-auto` })], { type: 'application/json' }));
+            const baseToken = encodeURIComponent(state.roomSaveToken || '');
+            navigator.sendBeacon(`/api/save?saveId=${encodeURIComponent(state.roomId)}-auto&baseToken=${baseToken}`, new Blob([JSON.stringify({ ...payload, saveId: `${state.roomId}-auto` })], { type: 'application/json' }));
           } catch (_) {}
         }
       });
@@ -4292,6 +4670,9 @@
           };
           state.nextArtifactId = Number(payload.world.nextArtifactId) || 1;
           state.greetCooldowns = new Map();
+          state.roomSaveToken = roomSaveTokenOf(payload);
+          state.roomSaveMeta = metaFromWorldPayload(payload);
+          state.roomSaveConflict = false;
           state.running = true;
           state.filter = 'all';
           state.followedAgentId = null;
@@ -4658,6 +5039,9 @@
         };
         state.nextArtifactId = Number(payload.world.nextArtifactId) || 1;
         state.greetCooldowns = new Map();
+        state.roomSaveToken = roomSaveTokenOf(payload);
+        state.roomSaveMeta = metaFromWorldPayload(payload);
+        state.roomSaveConflict = false;
 
         for (const agentData of payload.agents.slice(0, 40)) {
           const role = ROLES.find(r => r.name === agentData.role) || ROLES[0];

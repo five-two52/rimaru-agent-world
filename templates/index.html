@@ -89,7 +89,7 @@
       <button id="btn-share-room" class="px-2.5 py-1 rounded-lg bg-slate-700/60 hover:bg-slate-600/70 text-slate-100 text-xs font-medium transition cursor-pointer">
         Share Room
       </button>
-      <span id="room-presence" title="Players in this room" class="px-2 py-1 rounded-lg bg-emerald-500/10 text-emerald-300 text-[10px] font-medium border border-emerald-500/20">Connecting…</span>
+      <span id="room-presence" title="Players in this room" class="px-2 py-1 rounded-lg bg-emerald-500/10 text-emerald-300 text-[10px] font-medium border border-emerald-500/20 cursor-pointer hover:bg-emerald-500/20">Connecting…</span>
       <span id="storage-badge" title="Checking save storage…" class="px-2 py-1 rounded-lg bg-slate-700/40 text-slate-300 text-[10px] font-medium border border-slate-600/40 cursor-pointer">Saves: …</span>
       <button id="btn-toggle-panel" class="px-2.5 py-1 rounded-lg bg-slate-700/60 hover:bg-slate-600/70 text-slate-100 text-xs font-medium transition cursor-pointer">
         Notepad
@@ -361,6 +361,71 @@
       <span>Rimaru: <strong id="stat-rimaru-height" class="text-amber-300">32 Storeys</strong></span>
       <span class="text-slate-600">•</span>
       <span>Radius: <strong id="stat-radius" class="text-emerald-300">75 m</strong></span>
+    </div>
+  </div>
+
+  <!-- Share Room Modal -->
+  <div id="share-room-modal" class="fixed inset-0 z-40 hidden items-center justify-center bg-slate-950/70 p-3 backdrop-blur-sm">
+    <div id="share-room-card" class="glass-panel w-full max-w-md rounded-2xl border border-cyan-500/30 p-4 shadow-2xl space-y-3 text-xs max-h-[92vh] overflow-y-auto">
+      <div class="flex items-start justify-between gap-2">
+        <div>
+          <div class="text-sm font-bold text-cyan-300">Share Room</div>
+          <div id="share-room-status" class="mt-0.5 text-[10px] text-slate-400">Checking room…</div>
+        </div>
+        <button id="btn-close-share-room" title="Close" class="rounded-lg px-2 py-1 text-xs text-slate-300 hover:bg-slate-700/70 cursor-pointer">✕</button>
+      </div>
+
+      <div class="rounded-xl border border-slate-700/70 bg-slate-900/70 p-2.5 space-y-2">
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-[10px] font-semibold text-slate-300">Room ID</span>
+          <span id="share-room-id" class="font-mono-code text-cyan-300 truncate">-</span>
+        </div>
+        <div class="flex gap-1.5">
+          <input id="share-room-link" type="text" readonly class="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950/70 px-2 py-1.5 text-[10px] text-slate-200 outline-none focus:border-cyan-400 select-all" />
+          <button id="btn-copy-room-link" class="shrink-0 rounded-lg bg-cyan-500/25 hover:bg-cyan-500/40 px-2.5 py-1.5 text-[10px] font-semibold text-cyan-200 cursor-pointer">Copy Link</button>
+        </div>
+        <div class="flex gap-1.5">
+          <button id="btn-copy-room-id" class="flex-1 rounded-lg bg-slate-700/70 hover:bg-slate-600 px-2 py-1.5 text-[10px] font-medium text-slate-200 cursor-pointer">Copy ID</button>
+          <button id="btn-copy-room-invite" class="flex-1 rounded-lg bg-purple-500/25 hover:bg-purple-500/40 px-2 py-1.5 text-[10px] font-medium text-purple-200 cursor-pointer">Copy Invite Text</button>
+        </div>
+      </div>
+
+      <div class="rounded-xl border border-slate-700/70 bg-slate-900/70 p-2.5 space-y-2">
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-[10px] font-semibold text-slate-300">Your display name</span>
+          <span class="text-[9px] text-slate-500">shown to others in live rooms</span>
+        </div>
+        <div class="flex gap-1.5">
+          <input id="share-player-name" type="text" maxlength="32" placeholder="Explorer" class="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950/70 px-2 py-1.5 text-[11px] text-slate-100 outline-none focus:border-cyan-400" />
+          <button id="btn-save-player-name" class="shrink-0 rounded-lg bg-emerald-500/25 hover:bg-emerald-500/40 px-2.5 py-1.5 text-[10px] font-semibold text-emerald-200 cursor-pointer">Save</button>
+        </div>
+        <div>
+          <div id="share-room-players-count" class="mb-1 text-[9px] font-semibold uppercase tracking-wide text-slate-500">People in this room</div>
+          <div id="share-online-list" class="space-y-1"></div>
+        </div>
+      </div>
+
+      <div class="rounded-xl border border-slate-700/70 bg-slate-900/70 p-2.5 space-y-2">
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-[10px] font-semibold text-slate-300">Shared world save</span>
+          <span id="share-save-badge" class="rounded-md border border-slate-600/50 bg-slate-800/60 px-1.5 py-0.5 text-[9px] font-semibold text-slate-300">-</span>
+        </div>
+        <div id="share-save-info" class="text-[10px] leading-relaxed text-slate-400">Checking the room's latest save…</div>
+        <div class="flex gap-1.5">
+          <button id="btn-refresh-shared-world" class="flex-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/35 px-2.5 py-1.5 text-[10px] font-semibold text-amber-200 transition cursor-pointer">Load Latest Shared Save</button>
+          <button id="btn-overwrite-shared-world" title="Replace the shared save with your current world" class="hidden shrink-0 rounded-lg bg-rose-500/20 hover:bg-rose-500/35 px-2.5 py-1.5 text-[10px] font-semibold text-rose-200 transition cursor-pointer disabled:opacity-40 disabled:cursor-default">Overwrite</button>
+        </div>
+        <div id="share-save-hint" class="text-[9px] leading-relaxed text-slate-500"></div>
+      </div>
+
+      <div class="rounded-xl border border-slate-700/70 bg-slate-900/70 p-2.5 space-y-2">
+        <div class="text-[10px] font-semibold text-slate-300">Join another room</div>
+        <div class="flex gap-1.5">
+          <input id="share-join-input" type="text" maxlength="300" placeholder="Paste room link or room ID" class="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950/70 px-2 py-1.5 text-[10px] text-slate-100 outline-none focus:border-cyan-400" />
+          <button id="btn-join-room" class="shrink-0 rounded-lg bg-cyan-500/25 hover:bg-cyan-500/40 px-2.5 py-1.5 text-[10px] font-semibold text-cyan-200 cursor-pointer">Join</button>
+        </div>
+        <button id="btn-new-room" class="w-full rounded-lg bg-slate-700/70 hover:bg-slate-600 px-2.5 py-1.5 text-[10px] font-medium text-slate-200 cursor-pointer">Create New Room</button>
+      </div>
     </div>
   </div>
 
