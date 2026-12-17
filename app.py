@@ -72,6 +72,39 @@ def api_provider():
     return jsonify({"provider": provider, "model": resolve_model(provider) if model or os.getenv("GROQ_API_KEY") or os.getenv("COARENA_API_KEY") else "not configured"})
 
 
+def load_postgres_snapshot(save_id="default"):
+    try:
+        import psycopg
+    except ImportError:
+        return None
+    dsn = os.getenv("POSTGRES_URL") or os.getenv("DATABASE_URL")
+    if not dsn:
+        return None
+    with psycopg.connect(dsn, connect_timeout=5) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT payload FROM rimaru_world_saves WHERE id = %s", (save_id,))
+            row = cur.fetchone()
+            return row[0] if row else None
+
+
+def save_postgres_snapshot(payload, save_id="default"):
+    try:
+        import psycopg
+    except ImportError:
+        return False
+    dsn = os.getenv("POSTGRES_URL") or os.getenv("DATABASE_URL")
+    if not dsn:
+        return False
+    with psycopg.connect(dsn, connect_timeout=5) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO rimaru_world_saves (id, payload, updated_at) VALUES (%s, %s::jsonb, NOW()) "
+                "ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()",
+                (save_id, json.dumps(payload, ensure_ascii=False)),
+            )
+    return True
+
+
 @app.post("/api/save")
 def api_save():
     payload = request.get_json(silent=True)
@@ -79,8 +112,12 @@ def api_save():
         return jsonify({"error": "Invalid save payload"}), 400
     try:
         import json
+        save_id = str(payload.get("saveId", "default"))[:80]
+        persisted = save_postgres_snapshot(payload, save_id)
+        if persisted:
+            return jsonify({"saved": True, "storage": "postgres", "saveId": save_id})
         SAVE_FILE.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        return jsonify({"saved": True, "path": str(SAVE_FILE)})
+        return jsonify({"saved": True, "storage": "local", "path": str(SAVE_FILE), "saveId": save_id})
     except Exception as exc:
         return jsonify({"error": str(exc)}), 500
 
@@ -88,8 +125,12 @@ def api_save():
 @app.get("/api/save")
 def api_load():
     try:
+        save_id = str(request.args.get("saveId", "default"))[:80]
+        postgres_payload = load_postgres_snapshot(save_id)
+        if postgres_payload:
+            return jsonify(postgres_payload)
         if not SAVE_FILE.exists():
-            return jsonify({"saved": False}), 404
+            return jsonify({"saved": False, "saveId": save_id}), 404
         import json
         payload = json.loads(SAVE_FILE.read_text(encoding="utf-8"))
         return jsonify(payload)
