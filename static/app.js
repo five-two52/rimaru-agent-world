@@ -454,6 +454,12 @@
           camCtrl.spherical.radius = Math.min(camCtrl.spherical.radius, 36);
           const chatTarget = document.getElementById('agent-chat-target');
           if (chatTarget) chatTarget.textContent = `Talking to ${ag.name}`;
+          if (agentChatMessages) {
+            agentChatMessages.innerHTML = '';
+            for (const entry of (ag.chatHistory || []).slice(-20)) {
+              appendAgentChat(entry.role === 'user' ? 'you' : 'agent', entry.text);
+            }
+          }
           updateCamBanner(ag.name);
           showToast(`Following ${ag.name} (${ag.skills.length} skills)`);
         }
@@ -1256,6 +1262,7 @@
           x: startX,
           z: startZ,
           heading: spawnAngle,
+          chatHistory: [],
           targetX: (Math.random() - 0.5) * state.worldRadius,
           targetZ: (Math.random() - 0.5) * state.worldRadius,
           pathQueue: [],
@@ -2630,6 +2637,47 @@
       const agentChatInput = document.getElementById('agent-chat-input');
       const agentChatTarget = document.getElementById('agent-chat-target');
 
+      function createLocalAgentReply(agent, text) {
+        const lower = text.toLowerCase();
+        const senses = senseEnvironment(agent);
+        const lastMemory = agent.mind.memories?.slice(-1)[0]?.event;
+
+        if (/what.*(doing|goal)|status|where/.test(lower)) {
+          return `I'm currently ${agent.mind.goal?.toLowerCase() || 'exploring'} as a ${agent.role.name}. I'm at (${agent.x.toFixed(0)}, ${agent.z.toFixed(0)}), with ${Math.round(agent.energy)}% energy${senses.nearMainRiver ? ' and I am watching the river' : ''}.`;
+        }
+        if (/energy|tired|rest|recharge/.test(lower)) {
+          return agent.energy < 35
+            ? 'I need to recharge soon. I remember a safe position and will return there.'
+            : `My energy is ${Math.round(agent.energy)}%. I can continue for now.`;
+        }
+        if (/river|water|bridge/.test(lower)) {
+          return senses.nearbyBridges.length
+            ? `I have bridge routes nearby. The closest is about ${Math.hypot(senses.nearbyBridges[0].x - agent.x, senses.nearbyBridges[0].z - agent.z).toFixed(0)} meters away.`
+            : 'I am avoiding river crossings until I find a safe bridge route.';
+        }
+        if (/skill|learn|know/.test(lower)) {
+          const skill = agent.skills[Math.floor(Math.random() * agent.skills.length)] || 'exploration';
+          return `My strongest available subject is ${skill}. I can learn more while I explore.`;
+        }
+        if (/come|follow|with me|help/.test(lower)) {
+          agent.targetX = Math.sin(agent.heading) * 12 + agent.x;
+          agent.targetZ = Math.cos(agent.heading) * 12 + agent.z;
+          return 'I understand. I will stay active and move in your direction.';
+        }
+        if (/stop|wait|stay/.test(lower)) {
+          agent.targetX = agent.x;
+          agent.targetZ = agent.z;
+          return 'I will hold this position and keep watch.';
+        }
+        if (agent.mind.emotion === 'lonely') {
+          return `I'm glad you spoke to me. I was feeling lonely, and you are the closest contact right now.`;
+        }
+        if (lastMemory) {
+          return `I remember: ${lastMemory} Right now, I am ${agent.mind.emotion || 'curious'} and focused on ${agent.mind.goal?.toLowerCase() || 'exploring'}.`;
+        }
+        return `I hear you. As a ${agent.role.name}, I am ${agent.mind.emotion || 'curious'} and currently ${agent.mind.goal?.toLower?agent.mind.goal.toLowerCase():'exploring'}.`;
+      }
+
       function appendAgentChat(role, text) {
         if (!agentChatMessages) return;
         const row = document.createElement('div');
@@ -2662,6 +2710,20 @@
         agentChatTarget.textContent = `Talking to ${agent.name}`;
         appendAgentChat('agent', 'Thinking...');
 
+        const localReply = createLocalAgentReply(agent, text);
+        appendAgentChat('agent', localReply);
+        showThought(agent, localReply, 'reply');
+
+        agent.chatHistory = agent.chatHistory || [];
+        agent.chatHistory.push({ role: 'user', text, at: Date.now() });
+        agent.chatHistory.push({ role: 'agent', text: localReply, at: Date.now() });
+        agent.chatHistory = agent.chatHistory.slice(-40);
+        agent.mind.social = Math.min(100, (agent.mind.social || 50) + 8);
+        agent.mind.relationships = agent.mind.relationships || {};
+        agent.mind.relationships.user = Math.min(100, (agent.mind.relationships.user || 0) + 3);
+        agent.mind.memories.push({ event: `User said: ${text.slice(0, 80)}`, importance: 2 });
+        agent.mind.memories = agent.mind.memories.slice(-20);
+
         try {
           const response = await fetch('/api/chat', {
             method: 'POST',
@@ -2675,8 +2737,10 @@
           const data = await response.json();
           if (!response.ok) throw new Error(data.detail || data.error || 'Agent chat failed');
 
-          if (agentChatMessages?.lastElementChild) agentChatMessages.lastElementChild.remove();
-          appendAgentChat('agent', data.reply || 'I am listening.');
+          const neuralReply = data.reply || localReply;
+          appendAgentChat('agent', neuralReply);
+          agent.chatHistory.push({ role: 'agent', text: neuralReply, at: Date.now(), neural: true });
+          agent.chatHistory = agent.chatHistory.slice(-40);
           showThought(agent, data.reply || 'I am listening.', 'reply');
           addNote('chat', `You -> ${agent.name}: "${text}"`);
           addNote('chat', `${agent.name} -> You: "${data.reply || 'I am listening.'}"`);
@@ -2947,6 +3011,7 @@
             stepAccum: a.stepAccum,
             stuckTime: a.stuckTime,
             stuckRecoveryCooldown: a.stuckRecoveryCooldown,
+            chatHistory: Array.isArray(a.chatHistory) ? a.chatHistory.slice(-40) : [],
             commonSense: a.commonSense,
             lastProgressX: a.lastProgressX,
             lastProgressZ: a.lastProgressZ,
@@ -3417,6 +3482,7 @@
             stepAccum: Number(agentData.stepAccum) || 0,
             stuckTime: Number(agentData.stuckTime) || 0,
             stuckRecoveryCooldown: Number(agentData.stuckRecoveryCooldown) || 0,
+            chatHistory: Array.isArray(agentData.chatHistory) ? agentData.chatHistory.slice(-40) : [],
             commonSense: agentData.commonSense || {
               avoidRiverRisk: 1,
               hazardTolerance: 0.65,
