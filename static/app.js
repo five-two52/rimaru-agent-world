@@ -2728,59 +2728,81 @@
         showToast(`Weather: ${state.weather}`);
       });
 
+      function buildWorldSavePayload() {
+        return {
+          version: 1,
+          savedAt: new Date().toISOString(),
+          world: {
+            worldRadius: state.worldRadius,
+            maxRadius: state.maxRadius,
+            expansionRate: state.expansionRate,
+            thoughtDuration: state.thoughtDuration,
+            agentSpeedMult: state.agentSpeedMult,
+            simSpeed: state.simSpeed,
+            skyTime: state.skyTime,
+            skyCycle: state.skyCycle,
+            weather: state.weather,
+            totalDistance: state.totalDistance,
+            totalChats: state.totalChats,
+            nextAgentIndex: state.nextAgentIndex,
+            llmProvider: llmProviderState.provider,
+            llmModel: llmProviderState.model,
+            llmDecisionsEnabled: llmProviderState.decisionsEnabled
+          },
+          agents: state.agents.map(a => ({
+            id: a.id,
+            name: a.name,
+            role: a.role.name,
+            personality: a.personality,
+            color: a.color,
+            x: a.x,
+            z: a.z,
+            heading: a.heading,
+            targetX: a.targetX,
+            targetZ: a.targetZ,
+            speed: a.speed,
+            distanceTraveled: a.distanceTraveled,
+            stepAccum: a.stepAccum,
+            stuckTime: a.stuckTime,
+            stuckRecoveryCooldown: a.stuckRecoveryCooldown,
+            lastProgressX: a.lastProgressX,
+            lastProgressZ: a.lastProgressZ,
+            walkPhase: a.walkPhase,
+            energy: a.energy,
+            credits: a.credits,
+            skills: a.skills,
+            mind: {
+              ...a.mind,
+              memories: Array.isArray(a.mind.memories)
+                ? a.mind.memories.slice(-20)
+                : Array.from(a.mind.memories || []).slice(-20)
+            },
+            building: { x: a.building.x, z: a.building.z, storeys: a.building.storeys }
+          }))
+        };
+      }
+
+      async function persistWorldSave(showConfirmation = false) {
+        const payload = buildWorldSavePayload();
+        try {
+          localStorage.setItem('rimaru_3d_world_save', JSON.stringify(payload));
+        } catch (_) {}
+        try {
+          await fetch('/api/save?saveId=auto', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ...payload, saveId: 'auto' }),
+            keepalive: true
+          });
+          if (showConfirmation) showToast('World autosaved');
+        } catch (_) {
+          if (showConfirmation) showToast('World saved locally');
+        }
+      }
+
       document.getElementById('btn-save-local').addEventListener('click', () => {
         try {
-          const payload = {
-            version: 1,
-            savedAt: new Date().toISOString(),
-            world: {
-              worldRadius: state.worldRadius,
-              maxRadius: state.maxRadius,
-              expansionRate: state.expansionRate,
-              thoughtDuration: state.thoughtDuration,
-              agentSpeedMult: state.agentSpeedMult,
-              simSpeed: state.simSpeed,
-              skyTime: state.skyTime,
-              skyCycle: state.skyCycle,
-              weather: state.weather,
-              totalDistance: state.totalDistance,
-              totalChats: state.totalChats,
-              nextAgentIndex: state.nextAgentIndex,
-              llmProvider: llmProviderState.provider,
-              llmModel: llmProviderState.model,
-              llmDecisionsEnabled: llmProviderState.decisionsEnabled
-            },
-            agents: state.agents.map(a => ({
-              id: a.id,
-              name: a.name,
-              role: a.role.name,
-              personality: a.personality,
-              color: a.color,
-              x: a.x,
-              z: a.z,
-              heading: a.heading,
-              targetX: a.targetX,
-              targetZ: a.targetZ,
-              speed: a.speed,
-              distanceTraveled: a.distanceTraveled,
-              stepAccum: a.stepAccum,
-              stuckTime: a.stuckTime,
-              stuckRecoveryCooldown: a.stuckRecoveryCooldown,
-              lastProgressX: a.lastProgressX,
-              lastProgressZ: a.lastProgressZ,
-              walkPhase: a.walkPhase,
-              energy: a.energy,
-              credits: a.credits,
-              skills: a.skills,
-              mind: {
-                ...a.mind,
-                memories: Array.isArray(a.mind.memories)
-                  ? a.mind.memories.slice(-20)
-                  : Array.from(a.mind.memories || []).slice(-20)
-              },
-              building: { x: a.building.x, z: a.building.z, storeys: a.building.storeys }
-            }))
-          };
+          const payload = buildWorldSavePayload();
           localStorage.setItem('rimaru_3d_world_save', JSON.stringify(payload));
           fetch('/api/save', {
             method: 'POST',
@@ -2792,6 +2814,29 @@
         } catch (_) {
           showToast('Browser storage unavailable in preview');
         }
+      });
+
+      const AUTOSAVE_INTERVAL_MS = 25000;
+      let autosaveTimer = null;
+
+      function startWorldAutosave() {
+        if (autosaveTimer) clearInterval(autosaveTimer);
+        autosaveTimer = setInterval(() => {
+          persistWorldSave(false);
+        }, AUTOSAVE_INTERVAL_MS);
+      }
+
+      window.addEventListener('beforeunload', () => {
+        const payload = buildWorldSavePayload();
+        try {
+          localStorage.setItem('rimaru_3d_world_save', JSON.stringify(payload));
+        } catch (_) {}
+        try {
+          navigator.sendBeacon('/api/save?saveId=auto', new Blob([JSON.stringify({ ...payload, saveId: 'auto' })], { type: 'application/json' }));
+        } catch (_) {}
+      });
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') persistWorldSave(false);
       });
 
       document.getElementById('btn-load-local').addEventListener('click', async () => {
@@ -3136,19 +3181,121 @@
       state.roadNodes.push({ x: 44, z: 0 }, { x: 0, z: -48 });
       populateFeaturesInRing(16, state.worldRadius - 3, 58);
 
-      for (let i = 0; i < 6; i++) {
-        spawnAgent(null);
-      }
-      addNote('world', 'Rimaru Central Tower (32 storeys) initialized at (0, 0).');
-      requestAnimationFrame(() => {
-        const loading = document.getElementById('loading-screen');
-        if (loading) {
-          loading.style.opacity = '0';
-          setTimeout(() => loading.remove(), 500);
+      async function tryAutoRestoreOnStartup() {
+        let payload = null;
+        try {
+          const response = await fetch('/api/save?saveId=auto', { cache: 'no-store' });
+          if (response.ok) payload = await response.json();
+        } catch (_) {}
+
+        if (!payload) {
+          try {
+            const raw = localStorage.getItem('rimaru_3d_world_save');
+            if (raw) payload = JSON.parse(raw);
+          } catch (_) {}
         }
+
+        if (!payload || payload.version !== 1 || !payload.world || !Array.isArray(payload.agents)) return false;
+
+        state.worldRadius = Math.max(75, Math.min(payload.world.maxRadius || 340, Number(payload.world.worldRadius) || 75));
+        state.expansionRate = Number(payload.world.expansionRate) || state.expansionRate;
+        state.thoughtDuration = Number(payload.world.thoughtDuration) || state.thoughtDuration;
+        state.agentSpeedMult = Number(payload.world.agentSpeedMult) || state.agentSpeedMult;
+        state.simSpeed = Number(payload.world.simSpeed) || 1;
+        state.skyTime = Number(payload.world.skyTime) || state.skyTime;
+        state.skyCycle = payload.world.skyCycle === true;
+        state.weather = payload.world.weather || 'clear';
+        state.totalDistance = Number(payload.world.totalDistance) || 0;
+        state.totalChats = Number(payload.world.totalChats) || 0;
+        state.nextAgentIndex = Number(payload.world.nextAgentIndex) || payload.agents.length;
+
+        for (const agentData of payload.agents.slice(0, 40)) {
+          const role = ROLES.find(r => r.name === agentData.role) || ROLES[0];
+          const x = Number.isFinite(agentData.x) ? agentData.x : 0;
+          const z = Number.isFinite(agentData.z) ? agentData.z : 0;
+          const mesh = createHumanoidBotMesh(agentData.color || COLORS[0], agentData.id || 'restored', role.name);
+          mesh.position.set(x, 0, z);
+          mesh.rotation.y = Number(agentData.heading) || 0;
+
+          const agent = {
+            id: String(agentData.id || 'restored_' + state.nextAgentIndex++),
+            name: String(agentData.name || 'Restored Agent').slice(0, 40),
+            color: Number(agentData.color) || COLORS[0],
+            role,
+            personality: String(agentData.personality || 'Curious Explorer'),
+            x,
+            z,
+            heading: Number(agentData.heading) || 0,
+            targetX: Number(agentData.targetX) || x,
+            targetZ: Number(agentData.targetZ) || z,
+            speed: Number(agentData.speed) || 5,
+            distanceTraveled: Number(agentData.distanceTraveled) || 0,
+            stepAccum: Number(agentData.stepAccum) || 0,
+            stuckTime: Number(agentData.stuckTime) || 0,
+            stuckRecoveryCooldown: Number(agentData.stuckRecoveryCooldown) || 0,
+            lastProgressX: Number(agentData.lastProgressX) || x,
+            lastProgressZ: Number(agentData.lastProgressZ) || z,
+            walkPhase: Number(agentData.walkPhase) || 0,
+            energy: Math.max(0, Math.min(100, Number(agentData.energy) || 100)),
+            credits: Number(agentData.credits) || 0,
+            skills: Array.isArray(agentData.skills) ? agentData.skills.map(skill => String(skill)).slice(0, 30) : [],
+            mind: {
+              goal: agentData.mind?.goal || 'EXPLORE',
+              lastThought: agentData.mind?.lastThought || 'Restored from autosave.',
+              chatCooldown: Number(agentData.mind?.chatCooldown) || 1,
+              learnCooldown: Number(agentData.mind?.learnCooldown) || 8,
+              buildCooldown: Number(agentData.mind?.buildCooldown) || 24,
+              state: ['EXPLORING', 'RECHARGING', 'TALKING', 'LISTENING'].includes(agentData.mind?.state) ? agentData.mind.state : 'EXPLORING',
+              partnerId: null,
+              emotion: String(agentData.mind?.emotion || 'curious'),
+              will: Number(agentData.mind?.will) || 0.75,
+              curiosity: Number(agentData.mind?.curiosity) || 70,
+              social: Number(agentData.mind?.social) || 55,
+              confidence: Number(agentData.mind?.confidence) || 60,
+              rest: Number(agentData.mind?.rest) || 80,
+              relationships: agentData.mind?.relationships || {},
+              memories: Array.isArray(agentData.mind?.memories) ? agentData.mind.memories.slice(-20) : [],
+              decisionCooldown: Number(agentData.mind?.decisionCooldown) || 8,
+              llmDeciding: false
+            },
+            mesh,
+            building: null,
+            pathQueue: [],
+            pathTargetKey: ''
+          };
+
+          agent.building = createBuildingForAgent(agent, Number(agentData.building?.x) || x, Number(agentData.building?.z) || z);
+          rebuildBuildingStoreys(agent.building, Number(agentData.building?.storeys) || agent.skills.length + 1);
+          state.agents.push(agent);
+        }
+
+        groundMesh.scale.set(state.worldRadius, 1, state.worldRadius);
+        frontierRing.scale.set(state.worldRadius, 1, state.worldRadius);
+        updateMountains();
+        extendRiverTo(state.worldRadius);
+        return true;
+      }
+
+      tryAutoRestoreOnStartup().then(restored => {
+        if (restored) {
+          showToast('Continued from your last autosave');
+        } else {
+          for (let i = 0; i < 6; i++) spawnAgent(null);
+          addNote('world', 'Rimaru Central Tower (32 storeys) initialized at (0, 0).');
+        }
+
+        addNote('world', restored ? 'Autosave restoration complete.' : 'Fresh world initialization complete.');
+        requestAnimationFrame(() => {
+          const loading = document.getElementById('loading-screen');
+          if (loading) {
+            loading.style.opacity = '0';
+            setTimeout(() => loading.remove(), 500);
+          }
+        });
+        refreshCoarenaStatus();
+        loadLlmModels(llmProviderState.provider);
+        startWorldAutosave();
+        drawMinimap();
+        requestAnimationFrame(animate);
       });
-      refreshCoarenaStatus();
-      loadLlmModels(llmProviderState.provider);
-      drawMinimap();
-      requestAnimationFrame(animate);
     })();
