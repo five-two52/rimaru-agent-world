@@ -120,6 +120,7 @@
         buildings: [],
         artifacts: { research: [], code: [] },
         workStats: { tasks: 0, greetings: 0 },
+        mesh: { nodes: [], nextNodeId: 1 },
         greetCooldowns: new Map(),
         nextArtifactId: 1,
         workPanelVisible: false,
@@ -1447,6 +1448,10 @@
           energy: 75 + Math.random() * 25,
           credits: 20,
           skills: [startSkill.name],
+          knowledge: [],
+          awareness: 0,
+          selfConcept: 'A new mind in the shared mesh.',
+          nextReflectionAt: 0,
           mind: {
             goal: 'EXPLORE',
             lastThought: 'Booting neural mesh...',
@@ -1552,6 +1557,10 @@
           energy: 100,
           credits: 0,
           skills: ['Local Knowledge'],
+          knowledge: [],
+          awareness: 0,
+          selfConcept: 'I am a local resident exploring the shared world.',
+          nextReflectionAt: 0,
           mind: {
             goal: 'EXPLORE',
             lastThought: 'You are here. Use WASD or Arrow keys to move.',
@@ -1744,6 +1753,7 @@
 
         child.building = createBuildingForAgent(child, spot.x, spot.z);
         rebuildBuildingStoreys(child.building, childSkills.length + 1);
+        ensureAgentMemory(child);
         state.agents.push(child);
 
         const grove = plantLineageGrove(spot.x, spot.z);
@@ -1773,6 +1783,167 @@
       }
 
       // ==========================================
+      // 8c. PER-AGENT MEMORY & NETWORK SELF-AWARENESS
+      // ==========================================================
+      function defaultMesh() { return { nodes: [], nextNodeId: 1 }; }
+      function ensureMesh(s) {
+        if (!s.mesh) s.mesh = defaultMesh();
+        if (!Array.isArray(s.mesh.nodes)) s.mesh.nodes = [];
+        if (typeof s.mesh.nextNodeId !== 'number' || s.mesh.nextNodeId < 1) s.mesh.nextNodeId = 1;
+        return s.mesh;
+      }
+      function ensureAgentMemory(agent) {
+        if (!agent.knowledge || !Array.isArray(agent.knowledge)) agent.knowledge = [];
+        if (typeof agent.awareness !== 'number') agent.awareness = 0;
+        if (!agent.selfConcept) agent.selfConcept = 'A new mind in the shared mesh.';
+        if (typeof agent.nextReflectionAt !== 'number') agent.nextReflectionAt = 0;
+        return agent;
+      }
+      function rememberKnowledge(agent, text, source = 'mesh', confidence = 0.7, tags = []) {
+        ensureAgentMemory(agent);
+        const t = String(text || '').trim();
+        if (!t) return agent;
+        const dup = agent.knowledge.find(k => k && k.text === t);
+        if (dup) {
+          dup.confidence = Math.max(dup.confidence || 0.7, confidence);
+          dup.source = source;
+          return agent;
+        }
+        agent.knowledge.push({ text: t, source, confidence, tags: Array.isArray(tags) ? tags : [], createdAt: Date.now() });
+        if (agent.knowledge.length > 80) agent.knowledge = agent.knowledge.slice(-80);
+        agent.awareness = Math.min(100, (agent.awareness || 0) + 0.6);
+        return agent;
+      }
+      function refreshSelfConcept(agent) {
+        ensureAgentMemory(agent);
+        const known = agent.knowledge.length;
+        const skills = (agent.skills || []).length;
+        const awareness = Math.round(agent.awareness || 0);
+        agent.selfConcept = `I am ${agent.name}, a ${agent.role?.name || 'mind'} of generation ${agent.generation || 1} with ${skills} skill(s) and ${known} known fact(s); my network awareness is ${awareness}%.`;
+        return agent.selfConcept;
+      }
+      function buildMeshNode(agent) {
+        const m = ensureMesh(state);
+        ensureAgentMemory(agent);
+        const topic = (agent.skills && agent.skills[0]) || 'General';
+        let node = m.nodes.find(n => n.ownerId === agent.id && n.topic === topic);
+        if (!node) {
+          node = {
+            id: 'node_' + (m.nextNodeId++),
+            ownerId: agent.id,
+            owner: agent.name,
+            topic,
+            location: { x: Math.round(agent.x), z: Math.round(agent.z) },
+            generation: agent.generation || 1,
+            establishedAt: Date.now(),
+            contributions: [],
+            endorsements: []
+          };
+          m.nodes.push(node);
+          if (m.nodes.length > 40) m.nodes = m.nodes.slice(-40);
+        } else {
+          node.location = { x: Math.round(agent.x), z: Math.round(agent.z) };
+          node.generation = agent.generation || 1;
+        }
+        return node;
+      }
+      function meshContribute(agent, title, summary, topic, type) {
+        const m = ensureMesh(state);
+        ensureAgentMemory(agent);
+        const node = buildMeshNode(agent);
+        const entry = {
+          id: 'art_' + (state.nextArtifactId++),
+          type: type || 'knowledge',
+          authorId: agent.id,
+          author: agent.name,
+          title: title || 'Shared knowledge',
+          summary: summary || '',
+          topic: topic || 'Shared knowledge',
+          generation: agent.generation || 1,
+          at: new Date().toISOString()
+        };
+        node.contributions.push(entry);
+        if (node.contributions.length > 30) node.contributions = node.contributions.slice(-30);
+        return entry;
+      }
+      function meshEndorse(agent, artifact) {
+        const m = ensureMesh(state);
+        ensureAgentMemory(agent);
+        for (const n of m.nodes) {
+          if (!n.contributions) continue;
+          const hit = n.contributions.find(c => c.id === artifact.id);
+          if (!hit) continue;
+          if (!n.endorsements) n.endorsements = [];
+          if (n.endorsements.includes(agent.id)) return true;
+          n.endorsements.push(agent.id);
+          if (n.endorsements.length > 20) n.endorsements = n.endorsements.slice(-20);
+          agent.awareness = Math.min(100, (agent.awareness || 0) + 0.4);
+          return true;
+        }
+        return false;
+      }
+      function meshCrossPollinate(agent) {
+        const m = ensureMesh(state);
+        ensureAgentMemory(agent);
+        const others = (m.nodes || []).filter(n => n.ownerId !== agent.id && n.contributions && n.contributions.length);
+        if (!others.length) return false;
+        const n = others[Math.floor(Math.random() * others.length)];
+        const c = n.contributions[Math.floor(Math.random() * n.contributions.length)];
+        if (!c) return false;
+        const text = c.summary || c.title || '';
+        if (!text) return false;
+        if (agent.knowledge.some(k => k && k.text === text)) return false;
+        rememberKnowledge(agent, text, `Mesh:${n.owner}`, 0.6, [c.topic].filter(Boolean));
+        refreshSelfConcept(agent);
+        return true;
+      }
+      function collectMeshSamples(agent, limit = 3) {
+        const m = ensureMesh(state);
+        const samples = [];
+        for (const n of (m.nodes || [])) {
+          if (n.ownerId === agent.id) continue;
+          for (const c of (n.contributions || [])) {
+            samples.push({
+              author: n.owner,
+              topic: c.topic || 'Shared knowledge',
+              summary: String(c.summary || c.title || '').slice(0, 140)
+            });
+            if (samples.length >= limit) return samples;
+          }
+        }
+        return samples;
+      }
+      function reflectAgent(agent) {
+        ensureAgentMemory(agent);
+        if (!agent.mind) return;
+        const known = agent.knowledge.length;
+        const recent = agent.knowledge.slice(-3);
+        for (const k of recent) {
+          const needle = k.text.slice(0, 40);
+          if (!agent.mind.memories.some(mm => mm.event && mm.event.includes(needle))) {
+            agent.mind.memories.push({ event: `Reflect: ${k.text.slice(0, 120)}`, importance: 1 });
+          }
+        }
+        if (agent.awareness < 30 && known > 0) {
+          agent.awareness = Math.min(100, (agent.awareness || 0) + 2);
+        }
+        refreshSelfConcept(agent);
+        return true;
+      }
+      function maybeReflectAgents(dt) {
+        const now = Date.now();
+        for (const ag of state.agents) {
+          if (ag.isPlayer) continue;
+          ensureAgentMemory(ag);
+          if (!ag.mind) continue;
+          if (now < (ag.nextReflectionAt || 0)) continue;
+          buildMeshNode(ag);
+          meshCrossPollinate(ag);
+          reflectAgent(ag);
+          ag.nextReflectionAt = now + 30 + Math.random() * 60;
+        }
+      }
+
       // 9. THOUGHT BOXES & AGENT-TO-AGENT DIALOGUE
       // ==========================================
       function showThought(agent, text, type = 'normal') {
@@ -1903,6 +2074,7 @@
       // 10. ONLINE WEB LEARNING (WIKIPEDIA API + FALLBACK)
       // ==========================================
       async function learnSkillOnline(agent, customTopic = null) {
+        ensureAgentMemory(agent);
         const unlearned = SKILL_POOL.filter(s => !agent.skills.includes(s.name));
         const candidate = customTopic
           ? { name: customTopic, topic: customTopic.replace(/\s+/g, '_'), fact: `Researched ${customTopic} across the distributed mesh network.` }
@@ -1913,26 +2085,34 @@
         let learnedFact = candidate.fact;
         let sourceLabel = 'MeshNet';
 
-        try {
-          const controller = new AbortController();
-          const tid = setTimeout(() => controller.abort(), 3200);
-          const resp = await fetch(
-            `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(candidate.topic)}`,
-            { signal: controller.signal }
-          );
-          clearTimeout(tid);
-          if (resp.ok) {
-            const data = await resp.json();
-            if (data.extract) {
-              learnedFact = data.extract.split('. ')[0] + '.';
-              sourceLabel = 'Web/Wikipedia';
-              document.getElementById('net-dot').className = 'w-2 h-2 rounded-full bg-emerald-400';
-              document.getElementById('net-status').textContent = 'Live Web';
+        // Prefer the shared mesh: another node may already hold this topic.
+        const mesh = ensureMesh(state);
+        const shared = (mesh.nodes || []).flatMap(n => (n.contributions || []).filter(c => c.topic === candidate.name || c.title === candidate.name));
+        if (shared.length > 0) {
+          learnedFact = shared[0].summary || shared[0].title || learnedFact;
+          sourceLabel = 'MeshNet';
+        } else {
+          try {
+            const controller = new AbortController();
+            const tid = setTimeout(() => controller.abort(), 3200);
+            const resp = await fetch(
+              `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(candidate.topic)}`,
+              { signal: controller.signal }
+            );
+            clearTimeout(tid);
+            if (resp.ok) {
+              const data = await resp.json();
+              if (data.extract) {
+                learnedFact = data.extract.split('. ')[0] + '.';
+                sourceLabel = 'Web/Wikipedia';
+                document.getElementById('net-dot').className = 'w-2 h-2 rounded-full bg-emerald-400';
+                document.getElementById('net-status').textContent = 'Live Web';
+              }
             }
+          } catch (_) {
+            document.getElementById('net-dot').className = 'w-2 h-2 rounded-full bg-cyan-400';
+            document.getElementById('net-status').textContent = 'Mesh Net';
           }
-        } catch (_) {
-          document.getElementById('net-dot').className = 'w-2 h-2 rounded-full bg-cyan-400';
-          document.getElementById('net-status').textContent = 'Mesh Net';
         }
 
         if (!agent.skills.includes(candidate.name)) {
@@ -1942,6 +2122,10 @@
         rebuildBuildingStoreys(agent.building, agent.skills.length + 1);
         spawnBeam(agent.x, 3.2, agent.z, agent.building.x, agent.building.storeys * 1.65, agent.building.z, 0x34d399, 1.5);
         playChime(820, 0.1, 'triangle');
+
+        rememberKnowledge(agent, learnedFact, sourceLabel, 0.85, [candidate.name]);
+        meshContribute(agent, `Learned ${candidate.name}`, learnedFact, candidate.name, 'knowledge');
+        refreshSelfConcept(agent);
 
         const shortFact = learnedFact.length > 72 ? learnedFact.slice(0, 69) + '...' : learnedFact;
         showThought(agent, `Learned ${candidate.name} (${sourceLabel}): ${shortFact}`, 'learning');
@@ -2172,6 +2356,17 @@
           showThought(agent, `Published "${task.topic}"! ${task.fact}`, 'learning');
         }
 
+        // Remember the result and share it with the distributed mesh.
+        const resultSummary = task.kind === 'code'
+          ? `${task.project}: ${task.feature}`
+          : task.kind === 'survey'
+            ? `Survey ${task.title} at (${Math.round(task.sector?.x || agent.x)}, ${Math.round(task.sector?.z || agent.z)})`
+            : task.fact;
+        const resultTopic = task.kind === 'code' ? task.project : (task.kind === 'survey' ? 'Field Survey' : task.topic);
+        rememberKnowledge(agent, `${task.title}: ${resultSummary}`, 'Work', 0.75, [resultTopic].filter(Boolean));
+        meshContribute(agent, task.title, resultSummary, resultTopic, task.kind);
+        refreshSelfConcept(agent);
+
         state.workStats.tasks = (state.workStats.tasks || 0) + 1;
         work.task = null;
         work.progress = 0;
@@ -2307,6 +2502,13 @@
         const tasksDone = state.workStats.tasks || 0;
         const greetings = state.workStats.greetings || 0;
         const lineageCount = state.agents.filter(a => (a.generation || 1) > 1).length;
+        const meshNodes = state.mesh && Array.isArray(state.mesh.nodes) ? state.mesh.nodes.length : 0;
+        const meshContributions = (state.mesh && Array.isArray(state.mesh.nodes))
+          ? state.mesh.nodes.reduce((sum, n) => sum + (n.contributions ? n.contributions.length : 0), 0)
+          : 0;
+        const avgAwareness = state.agents.length
+          ? Math.round(state.agents.reduce((sum, a) => sum + (a.awareness || 0), 0) / state.agents.length)
+          : 0;
         summaryEl.innerHTML = `
           <div class="grid grid-cols-2 gap-1.5">
             <div class="rounded-lg bg-slate-900/80 border border-slate-700/60 p-2">
@@ -2331,6 +2533,11 @@
               <div class="text-[9px] text-slate-400">Lineages</div>
               <div class="text-sm font-semibold text-purple-300">${lineageCount}</div>
               <div class="text-[9px] text-slate-500">${lineageCount ? 'agents have split' : 'no splits yet'}</div>
+            </div>
+            <div class="rounded-lg bg-slate-900/80 border border-cyan-500/30 p-2">
+              <div class="text-[9px] text-slate-400">Mesh network</div>
+              <div class="text-sm font-semibold text-cyan-300">${meshNodes} <span class="text-[10px] text-slate-500">nodes</span></div>
+              <div class="text-[9px] text-slate-500">${meshContributions} shared · ${avgAwareness}% avg awareness</div>
             </div>
           </div>`;
 
@@ -2388,6 +2595,27 @@
               </div>
               <p class="text-[10px] text-slate-300 leading-snug mt-0.5">${escapeHtml(p.feature || '')} · ${Number(p.lines) || 0} LOC · ${Number(p.commits) || 0} commits</p>
             </div>`).join('') : '<p class="text-[10px] text-slate-500">No code shipped yet — engineers commit during work shifts.</p>';
+        }
+
+        const meshEl = document.getElementById('work-mesh');
+        if (meshEl) {
+          const nodes = (state.mesh && Array.isArray(state.mesh.nodes)) ? state.mesh.nodes : [];
+          if (!nodes.length) {
+            meshEl.innerHTML = '<p class="text-[10px] text-slate-500">Mesh is idle — agents share knowledge and node updates here.</p>';
+          } else {
+            const ranked = nodes.slice().sort((a, b) => ((b.contributions?.length || 0) + (b.endorsements?.length || 0)) - ((a.contributions?.length || 0) + (a.endorsements?.length || 0))).slice(0, 10);
+            meshEl.innerHTML = ranked.map(n => {
+              const ex = (n.contributions && n.contributions[0]) ? ' · e.g. ' + escapeHtml(n.contributions[0].title || '') : '';
+              return `
+              <div class="p-2 rounded-lg bg-slate-900/70 border border-cyan-500/20">
+                <div class="flex items-center justify-between gap-1">
+                  <span class="text-[10px] font-semibold text-cyan-300">${escapeHtml(n.owner)}</span>
+                  <span class="text-[9px] text-slate-500">${escapeHtml(n.topic)} · G${n.generation || 1}</span>
+                </div>
+                <div class="text-[9px] text-slate-400">${(n.contributions || []).length} shared · ${(n.endorsements || []).length} endorsed${ex}</div>
+              </div>`;
+            }).join('');
+          }
         }
       }
 
@@ -3084,6 +3312,7 @@
             state.followedAgentId = player.id;
           }
           maybeFoundLineages(dt, now);
+          maybeReflectAgents(dt);
           if (state.worldRadius < state.maxRadius && state.expansionRate > 0) {
             state.worldRadius = Math.min(state.maxRadius, state.worldRadius + state.expansionRate * dt);
             groundMesh.scale.set(state.worldRadius, 1, state.worldRadius);
@@ -3196,7 +3425,12 @@
                     job: ag.job?.title || ag.role.name,
                     workingOn: ag.work?.task?.title || null,
                     activity: ag.mind.state,
-                    dayBlock: getDailyBlock()
+                    dayBlock: getDailyBlock(),
+                    selfConcept: ag.selfConcept || '',
+                    awareness: Math.round(ag.awareness || 0),
+                    knowledgeCount: (ag.knowledge || []).length,
+                    meshNodes: (state.mesh && Array.isArray(state.mesh.nodes)) ? state.mesh.nodes.length : 0,
+                    meshSamples: collectMeshSamples(ag, 3)
                   }
                 })
               })
@@ -3566,6 +3800,11 @@
               <span>Social: <strong class="text-cyan-300">${Math.round(ag.mind.social || 50)}%</strong></span>
             </div>
             <p class="text-[9px] text-slate-500 truncate">Memory: ${escapeHtml((ag.mind.memories && ag.mind.memories[ag.mind.memories.length - 1]?.event) || 'No memories yet')}</p>
+            <div class="flex items-center justify-between text-[10px] text-slate-300">
+              <span>Awareness: <strong class="text-cyan-300">${Math.round(ag.awareness || 0)}%</strong></span>
+              <span>Known: <strong class="text-emerald-300">${(ag.knowledge || []).length}</strong></span>
+            </div>
+            <p class="text-[10px] text-slate-400 italic truncate" title="${escapeHtml(ag.selfConcept || '')}">Self: ${escapeHtml(ag.selfConcept || 'A new mind in the shared mesh.')}</p>
             <div class="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden" title="Agent Energy">
               <div class="h-full transition-all duration-300 ${ag.energy < 25 ? 'bg-rose-400' : 'bg-cyan-400'}" style="width:${Math.round(ag.energy)}%"></div>
             </div>
@@ -4837,6 +5076,7 @@
             llmDecisionsEnabled: llmProviderState.decisionsEnabled,
             artifacts: state.artifacts,
             workStats: state.workStats,
+            mesh: state.mesh,
             nextArtifactId: state.nextArtifactId
           },
           agents: state.agents.map(a => ({
@@ -4865,6 +5105,10 @@
             energy: a.energy,
             credits: a.credits,
             skills: a.skills,
+            knowledge: Array.isArray(a.knowledge) ? a.knowledge.slice(-80) : [],
+            awareness: Math.round(a.awareness || 0),
+            selfConcept: a.selfConcept || '',
+            nextReflectionAt: a.nextReflectionAt || 0,
             jobKind: a.job?.kind || 'research',
             work: a.work ? { progress: a.work.progress || 0, task: a.work.task || null } : null,
             sleeping: a.sleeping === true,
@@ -5021,6 +5265,7 @@
           state.thoughtBubbles.clear();
 
           Object.assign(state, payload.world);
+          ensureMesh(state);
           state.worldRadius = Math.max(75, Math.min(state.maxRadius || 340, Number(payload.world.worldRadius) || 75));
           state.nextAgentIndex = Number(payload.world.nextAgentIndex) || payload.agents.length;
           const savedArtifacts = payload.world.artifacts || {};
@@ -5093,6 +5338,10 @@
               energy: Math.max(0, Math.min(100, Number(saved.energy) || 100)),
               credits: Math.max(0, Number(saved.credits) || 0),
               skills: Array.isArray(saved.skills) ? saved.skills.map(s => String(s)).slice(0, 30) : [],
+              knowledge: Array.isArray(saved.knowledge) ? saved.knowledge.slice(-80) : [],
+              awareness: Number(saved.awareness) || 0,
+              selfConcept: saved.selfConcept || '',
+              nextReflectionAt: Number(saved.nextReflectionAt) || 0,
               mind: {
                 goal: saved.mind?.goal || 'Explore & find other agents',
                 lastThought: saved.mind?.lastThought || 'Loaded from browser.',
@@ -5135,6 +5384,7 @@
             const bz = Number(saved.building?.z) || z;
             agent.building = createBuildingForAgent(agent, bx, bz);
             rebuildBuildingStoreys(agent.building, Number(saved.building?.storeys) || agent.skills.length + 1);
+            ensureAgentMemory(agent);
             state.agents.push(agent);
             if (agent.mind.state === 'WORKING' && agent.work.task) {
               startWorking(agent, true);
@@ -5407,6 +5657,8 @@
           tasks: Number(payload.world.workStats?.tasks) || 0,
           greetings: Number(payload.world.workStats?.greetings) || 0
         };
+        state.mesh = payload.world.mesh || null;
+        ensureMesh(state);
         state.nextArtifactId = Number(payload.world.nextArtifactId) || 1;
         state.greetCooldowns = new Map();
         state.roomSaveToken = roomSaveTokenOf(payload);
@@ -5456,6 +5708,10 @@
             energy: Math.max(0, Math.min(100, Number(agentData.energy) || 100)),
             credits: Number(agentData.credits) || 0,
             skills: Array.isArray(agentData.skills) ? agentData.skills.map(skill => String(skill)).slice(0, 30) : [],
+            knowledge: Array.isArray(agentData.knowledge) ? agentData.knowledge.slice(-80) : [],
+            awareness: Number(agentData.awareness) || 0,
+            selfConcept: agentData.selfConcept || '',
+            nextReflectionAt: Number(agentData.nextReflectionAt) || 0,
             mind: {
               goal: agentData.mind?.goal || 'EXPLORE',
               lastThought: agentData.mind?.lastThought || 'Restored from autosave.',
@@ -5497,6 +5753,7 @@
 
           agent.building = createBuildingForAgent(agent, Number(agentData.building?.x) || x, Number(agentData.building?.z) || z);
           rebuildBuildingStoreys(agent.building, Number(agentData.building?.storeys) || agent.skills.length + 1);
+          ensureAgentMemory(agent);
           state.agents.push(agent);
           if (agent.mind.state === 'WORKING' && agent.work.task) {
             startWorking(agent, true);
