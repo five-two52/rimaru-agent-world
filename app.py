@@ -1,0 +1,129 @@
+import os
+
+from dotenv import load_dotenv
+from flask import Flask, jsonify, render_template, request
+
+from chat_service import chat_completion, decide_goal, list_models, resolve_model
+
+load_dotenv()
+
+from pathlib import Path
+
+app = Flask(__name__, template_folder="templates", static_folder="static")
+DATA_DIR = Path(os.getenv("RIMARU_DATA_DIR", "/app/data" if os.path.exists("/app") else "./data"))
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+SAVE_FILE = DATA_DIR / "rimaru-save.json"
+
+
+@app.get("/")
+def index():
+    return render_template("index.html")
+
+
+@app.get("/api/status")
+def api_status():
+    provider = os.getenv("LLM_PROVIDER", "groq").lower()
+    key_name = "GROQ_API_KEY" if provider == "groq" else "COARENA_API_KEY"
+    model_name = "GROQ_MODEL" if provider == "groq" else "COARENA_MODEL"
+    has_key = bool(os.getenv(key_name, ""))
+    configured_model = os.getenv(model_name, "").strip()
+    try:
+        active_model = resolve_model(provider) if has_key else configured_model or "not configured"
+        return jsonify({"available": has_key, "provider": provider, "model": active_model})
+    except Exception as exc:
+        return jsonify({"available": has_key, "model": configured_model or "unknown", "error": str(exc)}), 503
+
+
+@app.get("/api/models")
+def api_models():
+    provider = str(request.args.get("provider", os.getenv("LLM_PROVIDER", "groq"))).lower()
+    if provider not in {"groq", "coarena"}:
+        return jsonify({"error": "Provider must be groq or coarena"}), 400
+    try:
+        return jsonify({"provider": provider, "models": list_models(provider)})
+    except Exception as exc:
+        return jsonify({"provider": provider, "error": str(exc)}), 503
+
+
+@app.post("/api/provider")
+def api_provider():
+    payload = request.get_json(silent=True) or {}
+    provider = str(payload.get("provider", "")).lower()
+    model = str(payload.get("model", "")).strip()
+
+    if provider not in {"groq", "coarena"}:
+        return jsonify({"error": "Provider must be groq or coarena"}), 400
+
+    os.environ["LLM_PROVIDER"] = provider
+    if model:
+        os.environ["GROQ_MODEL" if provider == "groq" else "COARENA_MODEL"] = model
+
+    return jsonify({"provider": provider, "model": resolve_model(provider) if model or os.getenv("GROQ_API_KEY") or os.getenv("COARENA_API_KEY") else "not configured"})
+
+
+@app.post("/api/save")
+def api_save():
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "Invalid save payload"}), 400
+    try:
+        import json
+        SAVE_FILE.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        return jsonify({"saved": True, "path": str(SAVE_FILE)})
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.get("/api/save")
+def api_load():
+    try:
+        if not SAVE_FILE.exists():
+            return jsonify({"saved": False}), 404
+        import json
+        payload = json.loads(SAVE_FILE.read_text(encoding="utf-8"))
+        return jsonify(payload)
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.post("/api/chat")
+def api_chat():
+    payload = request.get_json(silent=True) or {}
+    message = str(payload.get("message", "")).strip()
+    agent_name = str(payload.get("agentName", "Rimaru agent")).strip()[:80]
+    provider = str(payload.get("provider", os.getenv("LLM_PROVIDER", "groq"))).lower()
+
+    if not message:
+        return jsonify({"error": "Message is required"}), 400
+    if len(message) > 2000:
+        return jsonify({"error": "Message is too long"}), 400
+
+    try:
+        result = chat_completion(message, agent_name, provider)
+        return jsonify(result)
+    except Exception as exc:
+        return jsonify({"error": "Coarena request failed", "detail": str(exc)}), 502
+
+
+@app.post("/api/agent/decide")
+def api_agent_decide():
+    payload = request.get_json(silent=True) or {}
+    agent_name = str(payload.get("agentName", "Agent")).strip()[:80]
+    role = str(payload.get("role", "Scout")).strip()[:40]
+    personality = str(payload.get("personality", "Curious Explorer")).strip()[:80]
+    state = payload.get("state", {})
+    provider = str(payload.get("provider", os.getenv("LLM_PROVIDER", "groq"))).lower()
+    if not isinstance(state, dict):
+        state = {}
+
+    try:
+        return jsonify(decide_goal(agent_name, role, personality, state, provider))
+    except Exception as exc:
+        return jsonify({"error": "Coarena decision failed", "detail": str(exc)}), 502
+
+
+if __name__ == "__main__":
+    host = os.getenv("HOST", "127.0.0.1")
+    port = int(os.getenv("PORT", os.getenv("RENDER_EXTERNAL_PORT", "5000")))
+    debug = os.getenv("DEBUG", "false").lower() in {"1", "true", "yes", "on"}
+    app.run(host=host, port=port, debug=debug)

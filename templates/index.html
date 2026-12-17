@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Rimaru 3D — Autonomous Agent World</title>
+  <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+<div id="loading-screen" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950 transition-opacity duration-500">
+  <div class="glass-panel rounded-2xl px-6 py-5 text-center shadow-2xl">
+    <div class="mx-auto mb-3 h-8 w-8 animate-spin rounded-full border-2 border-cyan-400 border-t-transparent"></div>
+    <h2 class="text-sm font-bold text-white">Initializing Rimaru World</h2>
+    <p class="mt-1 text-[10px] text-slate-400">Building terrain, agents, and neural minds...</p>
+  </div>
+</div>
+<div id="webgl-fallback" class="fixed inset-0 z-[60] hidden items-center justify-center bg-slate-950 p-6 text-center">
+  <div class="glass-panel max-w-md rounded-2xl p-6">
+    <h2 class="text-lg font-bold text-white">WebGL unavailable</h2>
+    <p class="mt-2 text-sm text-slate-300">Rimaru 3D needs hardware acceleration or a browser with WebGL support.</p>
+  </div>
+</div>
+<div id="canvas-container"></div>
+  <div id="thought-layer"></div>
+
+  <!-- Top HUD -->
+  <header class="fixed top-2 left-2 right-2 z-20 flex flex-wrap items-center justify-between gap-2 pointer-events-none">
+    <div class="glass-panel rounded-xl px-3 py-2 flex items-center gap-3 pointer-events-auto shadow-lg">
+      <div class="flex items-center gap-2">
+        <span class="w-2.5 h-2.5 rounded-full bg-cyan-400 animate-pulse"></span>
+        <div>
+          <h1 class="text-xs sm:text-sm font-bold tracking-tight text-white leading-none">RIMARU 3D</h1>
+          <p class="text-[10px] text-cyan-300/80 leading-tight">Autonomous Agent World</p>
+        </div>
+      </div>
+      <div class="h-6 w-px bg-slate-700 hidden sm:block"></div>
+      <div class="flex items-center gap-3 text-[11px]">
+        <div>
+          <span class="text-slate-400">Area</span>
+          <span id="stat-area" class="ml-1 font-semibold text-emerald-400 font-mono-code">0 m²</span>
+        </div>
+        <div>
+          <span class="text-slate-400">Agents</span>
+          <span id="stat-agents" class="ml-1 font-semibold text-cyan-300 font-mono-code">0</span>
+        </div>
+        <div class="hidden md:block">
+          <span class="text-slate-400">Buildings</span>
+          <span id="stat-buildings" class="ml-1 font-semibold text-amber-300 font-mono-code">0</span>
+        </div>
+        <div class="hidden lg:block">
+          <span class="text-slate-400">Distance</span>
+          <span id="stat-distance" class="ml-1 font-semibold text-purple-300 font-mono-code">0 m</span>
+        </div>
+        <div class="hidden sm:flex items-center gap-1">
+          <span id="net-dot" class="w-2 h-2 rounded-full bg-emerald-400"></span>
+          <span id="net-status" class="text-[10px] text-slate-300">Web Net</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Top Right Controls -->
+    <div class="glass-panel rounded-xl px-2.5 py-1.5 flex items-center gap-1.5 pointer-events-auto shadow-lg">
+      <button id="btn-toggle-sim" class="px-2.5 py-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/35 text-cyan-200 text-xs font-medium transition cursor-pointer">
+        Pause
+      </button>
+      <button id="btn-sim-speed" class="px-2 py-1 rounded-lg bg-slate-700/60 hover:bg-slate-600/70 text-cyan-300 text-xs font-mono-code font-semibold transition cursor-pointer">
+        1x
+      </button>
+      <button id="btn-spawn-agent" class="px-2.5 py-1 rounded-lg bg-purple-500/25 hover:bg-purple-500/40 text-purple-200 text-xs font-medium transition cursor-pointer">
+        + Agent &amp; Bldg
+      </button>
+      <button id="btn-learn-now" class="px-2.5 py-1 rounded-lg bg-emerald-500/25 hover:bg-emerald-500/40 text-emerald-200 text-xs font-medium transition cursor-pointer hidden sm:inline-flex">
+        Learn Online
+      </button>
+      <button id="btn-focus-rimaru" class="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/35 text-amber-200 text-xs font-medium transition cursor-pointer hidden md:inline-flex">
+        Rimaru
+      </button>
+      <button id="btn-toggle-labels" class="px-2 py-1 rounded-lg bg-slate-700/60 hover:bg-slate-600/70 text-slate-200 text-xs font-medium transition cursor-pointer hidden md:inline-flex">
+        Labels: On
+      </button>
+      <button id="btn-toggle-sound" class="px-2 py-1 rounded-lg bg-slate-700/60 hover:bg-slate-600/70 text-slate-300 text-xs font-medium transition cursor-pointer hidden sm:inline-flex">
+        Audio: Off
+      </button>
+      <button id="btn-toggle-panel" class="px-2.5 py-1 rounded-lg bg-slate-700/60 hover:bg-slate-600/70 text-slate-100 text-xs font-medium transition cursor-pointer">
+        Notepad
+      </button>
+    </div>
+  </header>
+
+  <!-- Right Side Drawer: Notepad & Agent Mind Inspector -->
+  <aside id="side-panel" class="fixed top-16 right-2 bottom-16 w-80 sm:w-96 z-20 glass-panel rounded-2xl flex flex-col overflow-hidden shadow-2xl transition-transform duration-200">
+    <!-- Tabs -->
+    <div class="flex border-b border-slate-700/70 bg-slate-900/50">
+      <button id="tab-notepad" class="flex-1 py-2.5 text-xs font-semibold text-cyan-300 border-b-2 border-cyan-400 cursor-pointer">
+        Notepad Log
+      </button>
+      <button id="tab-agents" class="flex-1 py-2.5 text-xs font-semibold text-slate-400 hover:text-slate-200 border-b-2 border-transparent cursor-pointer">
+        Agent Minds
+      </button>
+      <button id="tab-settings" class="flex-1 py-2.5 text-xs font-semibold text-slate-400 hover:text-slate-200 border-b-2 border-transparent cursor-pointer">
+        World &amp; Rate
+      </button>
+    </div>
+
+    <!-- Tab 1: Notepad -->
+    <div id="view-notepad" class="flex-1 flex flex-col min-h-0">
+      <div class="p-2 border-b border-slate-700/50 flex items-center justify-between gap-1 bg-slate-900/30">
+        <div class="flex gap-1 text-[10px]">
+          <button data-filter="all" class="np-filter px-2 py-1 rounded bg-cyan-500/30 text-cyan-200 font-medium cursor-pointer">All</button>
+          <button data-filter="move" class="np-filter px-2 py-1 rounded bg-slate-800 text-slate-400 hover:text-slate-200 cursor-pointer">Moves</button>
+          <button data-filter="chat" class="np-filter px-2 py-1 rounded bg-slate-800 text-slate-400 hover:text-slate-200 cursor-pointer">Chats</button>
+          <button data-filter="skill" class="np-filter px-2 py-1 rounded bg-slate-800 text-slate-400 hover:text-slate-200 cursor-pointer">Skills</button>
+          <button data-filter="world" class="np-filter px-2 py-1 rounded bg-slate-800 text-slate-400 hover:text-slate-200 cursor-pointer">World</button>
+        </div>
+        <div class="flex gap-1">
+          <button id="btn-download-notepad" title="Download Notepad .txt" class="px-2 py-1 rounded bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-300 text-[10px] font-medium cursor-pointer">
+            Save .txt
+          </button>
+          <button id="btn-clear-notepad" title="Clear Notepad" class="px-1.5 py-1 rounded bg-slate-800 hover:bg-rose-500/30 text-slate-400 hover:text-rose-200 text-[10px] cursor-pointer">
+            Clear
+          </button>
+        </div>
+      </div>
+      <div id="notepad-entries" class="flex-1 overflow-y-auto p-2.5 space-y-1.5 font-mono-code text-[11px] bg-slate-950/50"></div>
+      <!-- Custom Online Topic Input -->
+      <form id="form-teach-topic" class="p-2 border-t border-slate-700/60 bg-slate-900/60 flex gap-1.5">
+        <select id="select-cmd-mode" class="px-2 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-[11px] text-cyan-300 focus:outline-none">
+          <option value="teach">Teach Web</option>
+          <option value="chat">Talk to Bot</option>
+        </select>
+        <input id="input-teach-topic" type="text" placeholder="Topic (Mars) or message..." class="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-slate-950/90 border border-slate-700 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-cyan-400" />
+        <button type="submit" class="px-3 py-1.5 rounded-lg bg-emerald-500/25 hover:bg-emerald-500/40 text-emerald-200 text-xs font-semibold cursor-pointer">
+          Send
+        </button>
+      </form>
+    </div>
+
+    <!-- Tab 2: Agent Minds -->
+    <div id="view-agents" class="flex-1 hidden flex-col min-h-0 overflow-y-auto p-2.5 space-y-2">
+      <div id="agents-summary" class="p-2 rounded-xl bg-slate-900/90 border border-slate-700/70 flex items-center justify-between text-[10px] text-slate-300">
+        <span>Leader: <strong id="lbl-top-agent" class="text-amber-300">-</strong></span>
+        <span>Chats: <strong id="lbl-total-chats" class="text-cyan-300">0</strong></span>
+        <span>Skills: <strong id="lbl-total-skills" class="text-emerald-300">0</strong></span>
+      </div>
+      <div class="rounded-xl border border-slate-700/70 bg-slate-950/50 p-2">
+        <div class="mb-1 flex items-center justify-between">
+          <span class="text-[10px] font-semibold text-slate-300">Relationship Network</span>
+          <span class="text-[9px] text-slate-500">social bonds</span>
+        </div>
+        <canvas id="relationship-graph" width="340" height="180" class="h-[180px] w-full rounded-lg bg-slate-950/70"></canvas>
+      </div>
+      <div id="agents-list" class="space-y-2"></div>
+    </div>
+
+    <!-- Tab 3: World & Rate Controls -->
+    <div id="view-settings" class="flex-1 hidden flex-col min-h-0 overflow-y-auto p-3 space-y-4 text-xs">
+      <div class="space-y-1.5">
+        <div class="flex justify-between">
+          <label class="font-medium text-slate-200">Area Expansion Rate</label>
+          <span id="lbl-exp-rate" class="font-mono-code text-emerald-400">1.50 u/s</span>
+        </div>
+        <input id="slider-exp-rate" type="range" min="0" max="5" step="0.25" value="1.5" class="w-full" />
+        <p class="text-[11px] text-slate-400">Controls how fast the map radius expands while generating new trees, rivers, rocks, and landmarks.</p>
+      </div>
+
+      <div class="space-y-1.5">
+        <div class="flex justify-between">
+          <label class="font-medium text-slate-200">Thought Box Duration</label>
+          <span id="lbl-thought-dur" class="font-mono-code text-cyan-300">1.5 s</span>
+        </div>
+        <input id="slider-thought-dur" type="range" min="0.6" max="3.5" step="0.1" value="1.5" class="w-full" />
+        <p class="text-[11px] text-slate-400">Minimal duration for agent thought boxes above heads before the listener replies.</p>
+      </div>
+
+      <div class="space-y-1.5">
+        <div class="flex justify-between">
+          <label class="font-medium text-slate-200">Agent Speed &amp; Range Boost</label>
+          <span id="lbl-agent-speed" class="font-mono-code text-purple-300">1.2x</span>
+        </div>
+        <input id="slider-agent-speed" type="range" min="0.5" max="3.0" step="0.1" value="1.2" class="w-full" />
+      </div>
+
+      <div class="space-y-1.5">
+        <div class="flex justify-between items-center">
+          <label class="font-medium text-slate-200">Time of Day (Sky)</label>
+          <div class="flex items-center gap-2">
+            <label class="flex items-center gap-1 text-[10px] text-slate-300 cursor-pointer">
+              <input id="chk-sky-cycle" type="checkbox" class="accent-cyan-400" /> Auto
+            </label>
+            <span id="lbl-sky-time" class="font-mono-code text-amber-300">Bright Day</span>
+          </div>
+        </div>
+        <input id="slider-sky-time" type="range" min="0" max="100" step="1" value="30" class="w-full" />
+      </div>
+
+      <div class="space-y-1.5">
+        <div class="flex justify-between items-center">
+          <label class="font-medium text-slate-200">Atmosphere Weather</label>
+          <select id="select-weather" class="px-2 py-1 rounded bg-slate-900 border border-slate-700 text-xs text-cyan-300 focus:outline-none">
+            <option value="clear">Clear Sky</option>
+            <option value="rain">Cyber Rain</option>
+            <option value="snow">Starfall Snow</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="space-y-1.5 pt-2 border-t border-slate-700/60">
+        <label class="font-medium text-slate-200">AI Provider &amp; Model</label>
+        <div class="grid grid-cols-2 gap-2">
+          <select id="select-llm-provider" class="px-2 py-1.5 rounded bg-slate-900 border border-slate-700 text-xs text-cyan-300 focus:outline-none">
+            <option value="groq">Groq</option>
+            <option value="coarena">Coarena</option>
+          </select>
+          <select id="select-llm-model" class="px-2 py-1.5 rounded bg-slate-900 border border-slate-700 text-xs text-cyan-300 focus:outline-none">
+            <option value="">Loading models...</option>
+          </select>
+        </div>
+        <div class="flex gap-2">
+          <label class="flex flex-1 items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
+            <input id="chk-llm-decisions" type="checkbox" class="accent-cyan-400" disabled />
+            Enable LLM-powered agent decisions
+          </label>
+          <button id="btn-test-provider" class="px-2 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-200 text-[10px] font-semibold transition cursor-pointer">
+            Test
+          </button>
+        </div>
+        <button id="btn-refresh-models" class="w-full py-1.5 rounded-lg bg-slate-700/70 hover:bg-slate-600 text-slate-200 text-[11px] font-semibold transition cursor-pointer">
+          Refresh Models
+        </button>
+        <p id="llm-provider-status" class="text-[10px] text-slate-400">Checking provider status...</p>
+        <div id="llm-diagnostics" class="grid grid-cols-2 gap-1 rounded-lg border border-slate-700/60 bg-slate-950/40 p-2 text-[9px] text-slate-400">
+          <span>Provider: <strong id="llm-diagnostic-provider" class="text-cyan-300">-</strong></span>
+          <span>Latency: <strong id="llm-diagnostic-latency" class="text-emerald-300">-</strong></span>
+          <span class="col-span-2">Model: <strong id="llm-diagnostic-model" class="text-amber-300">-</strong></span>
+          <span class="col-span-2 truncate">Last decision: <strong id="llm-diagnostic-decision" class="text-purple-300">-</strong></span>
+        </div>
+      </div>
+
+      <div class="pt-2 border-t border-slate-700/60 space-y-2">
+        <button id="btn-boost-area" class="w-full py-2 rounded-lg bg-emerald-500/25 hover:bg-emerald-500/40 text-emerald-200 font-semibold transition cursor-pointer">
+          + Expand Area Burst (+15m Radius)
+        </button>
+        <button id="btn-boost-distance" class="w-full py-2 rounded-lg bg-purple-500/25 hover:bg-purple-500/40 text-purple-200 font-semibold transition cursor-pointer">
+          Boost Agent Exploration Range
+        </button>
+        <button id="btn-export-world" class="w-full py-2 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/35 text-cyan-200 font-semibold transition cursor-pointer">
+          Export World Snapshot (.json)
+        </button>
+        <div class="flex gap-2">
+          <button id="btn-save-local" class="flex-1 py-2 rounded-lg bg-slate-700/70 hover:bg-slate-600 text-slate-200 font-semibold transition cursor-pointer">
+            Save Progress
+          </button>
+          <button id="btn-load-local" class="flex-1 py-2 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/35 text-cyan-200 font-semibold transition cursor-pointer">
+            Load Progress
+          </button>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Bottom-Left Minimap Radar + Camera Banner -->
+  <div class="fixed bottom-2 left-2 right-2 z-20 flex flex-wrap items-end justify-between gap-2 pointer-events-none">
+    <div class="flex items-end gap-2 pointer-events-auto">
+      <div class="glass-panel rounded-2xl p-1.5 shadow-lg hidden sm:block">
+        <canvas id="minimap" width="112" height="112" class="rounded-xl block"></canvas>
+      </div>
+      <div id="selected-banner" class="glass-panel rounded-xl px-3 py-2 flex items-center gap-3 shadow-lg text-xs max-w-full">
+        <span class="text-slate-400">Camera:</span>
+        <span id="cam-target-label" class="font-semibold text-cyan-300 truncate max-w-[160px] sm:max-w-xs">Free Orbit (Drag to rotate, Scroll to zoom)</span>
+        <button id="btn-pov-cam" class="hidden px-2 py-0.5 rounded bg-purple-500/30 hover:bg-purple-500/50 text-purple-200 text-[11px] cursor-pointer">Bot POV</button>
+        <button id="btn-free-cam" class="hidden px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-slate-200 text-[11px] cursor-pointer">Reset Cam</button>
+      </div>
+    </div>
+    <div class="glass-panel rounded-xl px-3 py-1.5 text-[11px] text-slate-300 hidden md:flex items-center gap-3 pointer-events-auto">
+      <span>Click any bot to follow</span>
+      <span class="text-slate-600">•</span>
+      <span>Rimaru: <strong id="stat-rimaru-height" class="text-amber-300">32 Storeys</strong></span>
+      <span class="text-slate-600">•</span>
+      <span>Radius: <strong id="stat-radius" class="text-emerald-300">75 m</strong></span>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="fixed top-16 left-1/2 -translate-x-1/2 z-30 px-4 py-2 rounded-xl glass-panel border-cyan-400/50 text-xs font-medium text-cyan-100 shadow-xl opacity-0 pointer-events-none transition-opacity duration-200"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

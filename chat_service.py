@@ -1,0 +1,119 @@
+import os
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
+import json
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+DEFAULT_MODELS = {
+    "groq": "llama-3.3-70b-versatile",
+    "coarena": "gpt-4o-mini",
+}
+
+
+def _provider_request(provider: str, path: str, payload=None, timeout=30):
+    provider = provider.lower()
+    if provider == "groq":
+        base = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/")
+        key = os.getenv("GROQ_API_KEY", "")
+    elif provider == "coarena":
+        base = os.getenv("COARENA_BASE_URL", "https://coarena.ai/api/v1").rstrip("/")
+        key = os.getenv("COARENA_API_KEY", "")
+    else:
+        raise RuntimeError("Unknown provider")
+
+    if not key:
+        raise RuntimeError(f"{provider.upper()}_API_KEY is missing")
+
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    req = Request(
+        base + path,
+        data=data,
+        method="POST" if payload is not None else "GET",
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+    )
+
+    try:
+        with urlopen(req, timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:500]
+        raise RuntimeError(f"{provider} HTTP {exc.code}: {detail}")
+
+
+def list_models(provider: str = None, timeout=20):
+    provider = (provider or os.getenv("LLM_PROVIDER", "groq")).lower()
+    try:
+        data = _provider_request(provider, "/models", timeout=timeout)
+        rows = data.get("data", []) if isinstance(data, dict) else []
+        return [str(row.get("id") or row) for row in rows if row]
+    except (HTTPError, URLError, TimeoutError, RuntimeError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Could not retrieve {provider} models: {exc}")
+
+
+def resolve_model(provider: str = None, timeout=20):
+    provider = (provider or os.getenv("LLM_PROVIDER", "groq")).lower()
+    key_name = "GROQ_MODEL" if provider == "groq" else "COARENA_MODEL"
+    configured = os.getenv(key_name, "").strip()
+    if configured:
+        return configured
+
+    try:
+        models = list_models(provider, timeout)
+        if models:
+            preferred = next((model for model in models if "free" in model.lower()), models[0])
+            return preferred
+    except Exception:
+        pass
+
+    return DEFAULT_MODELS[provider]
+
+
+def chat_completion(message: str, agent_name: str = "Rimaru agent", provider: str = None):
+    provider = (provider or os.getenv("LLM_PROVIDER", "groq")).lower()
+    model = resolve_model(provider)
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": f"You are {agent_name}, a friendly autonomous robot in a 3D world. Keep replies concise and under 40 words."},
+            {"role": "user", "content": message},
+        ],
+        "temperature": 0.7,
+        "max_tokens": 120,
+    }
+
+    data = _provider_request(provider, "/chat/completions", payload, timeout=30)
+    return {
+        "provider": provider,
+        "reply": data["choices"][0]["message"]["content"].strip(),
+        "model": data.get("model", model),
+    }
+
+
+def decide_goal(agent_name: str, role: str, personality: str, state: dict, provider: str = None) -> dict:
+    allowed = {"EXPLORE", "SOCIALIZE", "LEARN", "BUILD", "RECHARGE", "GUARD"}
+    prompt = (
+        f"Name: {agent_name}. Role: {role}. Personality: {personality}. "
+        f"State: {json.dumps(state, ensure_ascii=False)}. "
+        "Choose exactly one goal for the next period from EXPLORE, SOCIALIZE, LEARN, BUILD, RECHARGE, GUARD. "
+        "Reply with compact JSON: {\"goal\":\"GOAL\",\"reason\":\"short reason\"}"
+    )
+
+    result = chat_completion(prompt, agent_name, provider)
+    text = result["reply"]
+    try:
+        start = text.find("{")
+        end = text.rfind("}")
+        parsed = json.loads(text[start:end + 1])
+        goal = str(parsed.get("goal", "EXPLORE")).upper()
+        if goal not in allowed:
+            goal = "EXPLORE"
+        return {"provider": result["provider"], "goal": goal, "reason": str(parsed.get("reason", "Independent decision"))[:160], "model": result["model"]}
+    except Exception:
+        return {"provider": result["provider"], "goal": "EXPLORE", "reason": "The model response was unclear; continuing to explore.", "model": result["model"]}

@@ -1,0 +1,4 @@
+your-domain.example {
+  encode zstd gzip
+  reverse_proxy rimaru:5000
+}

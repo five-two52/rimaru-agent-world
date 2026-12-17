@@ -1,0 +1,2863 @@
+(function () {
+      // ==========================================
+      // 1. STATE & CONFIGURATION
+      // ==========================================
+      const SKILL_POOL = [
+        { name: 'Cartography', topic: 'Cartography', fact: 'Geodesic projection reduces distortion across expanding terrain.' },
+        { name: 'Architecture', topic: 'Skyscraper', fact: 'Load-bearing diagrid cores enable taller multi-storey towers.' },
+        { name: 'Hydrology', topic: 'River_delta', fact: 'Meandering rivers deposit fertile sediment along outer bends.' },
+        { name: 'Botany', topic: 'Forest_ecology', fact: 'Canopy stratification boosts biodiversity in new biomes.' },
+        { name: 'Robotics', topic: 'Humanoid_robot', fact: 'Bipedal inverse kinematics stabilize walking over uneven ground.' },
+        { name: 'Mesh Networking', topic: 'Mesh_networking', fact: 'Decentralized nodes route packets without central bottlenecks.' },
+        { name: 'Linguistics', topic: 'Natural_language_processing', fact: 'Contextual embeddings help agents parse replies rapidly.' },
+        { name: 'Astrophysics', topic: 'Atmospheric_scattering', fact: 'Rayleigh scattering paints daylight skies blue and sunsets amber.' },
+        { name: 'Civil Engineering', topic: 'Arch_bridge', fact: 'Compression arches carry road traffic cleanly across rivers.' },
+        { name: 'AI Planning', topic: 'Multi-agent_system', fact: 'Autonomous agents coordinate exploration via shared state.' }
+      ];
+
+      const AGENT_NAMES = [
+        'Aether', 'Vega', 'Kael', 'Nova', 'Orion', 'Lyra', 'Zeph', 'Solis',
+        'Echo', 'Nyx', 'Atlas', 'Iris', 'Pulse', 'Sora', 'Draco', 'Lumen',
+        'Cyrus', 'Talia', 'Riven', 'Quill'
+      ];
+
+      const ROLES = [
+        { name: 'Scout', speedMult: 1.35, learnMult: 1.0, buildMult: 0.85, badgeClass: 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40' },
+        { name: 'Builder', speedMult: 0.95, learnMult: 0.85, buildMult: 1.8, badgeClass: 'bg-amber-500/20 text-amber-300 border-amber-500/40' },
+        { name: 'Scholar', speedMult: 1.0, learnMult: 2.0, buildMult: 0.9, badgeClass: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' }
+      ];
+
+      const PERSONALITIES = [
+        'Curious Explorer', 'Master Builder', 'Network Scholar',
+        'River Cartographer', 'Social Connector', 'Sky Watcher'
+      ];
+
+      const COLORS = [
+        0x38bdf8, 0xa855f7, 0x34d399, 0xfbbf24,
+        0xf472b6, 0xfb7185, 0x60a5fa, 0x2dd4bf
+      ];
+
+      const state = {
+        running: true,
+        simSpeed: 1,
+        soundEnabled: false,
+        labelsEnabled: true,
+        worldRadius: 75,
+        maxRadius: 340,
+        expansionRate: 1.5,
+        thoughtDuration: 1.5,
+        agentSpeedMult: 1.2,
+        totalDistance: 0,
+        totalChats: 0,
+        keysPressed: {},
+        skyTime: 30,
+        filter: 'all',
+        followedAgentId: null,
+        povMode: false,
+        panelOpen: true,
+        lastFeatureRadius: 75,
+        nextAgentIndex: 0,
+        notepad: [],
+        agents: [],
+        buildings: [],
+        roads: [],
+        roadNodes: [{ x: 0, z: 0 }],
+        trees: [],
+        obstacles: [{ x: 0, z: 0, r: 7.4, type: 'Rimaru' }],
+        riverSegments: [],
+        bridges: [],
+        clouds: [],
+        beams: [],
+        particles: [],
+        drones: [],
+        rimaruRings: [],
+        skyCycle: false,
+        weather: 'clear',
+        megaLandmarks: [],
+        rovers: [],
+        roadPaths: [],
+        motes: [],
+        thoughtBubbles: new Map(),
+        buildingLabels: new Map()
+      };
+
+      // ==========================================
+      // 2. WEB AUDIO SYNTH (OPTIONAL CHIMES)
+      // ==========================================
+      let audioCtx = null;
+      function playChime(freq = 520, duration = 0.08, type = 'sine') {
+        if (!state.soundEnabled) return;
+        try {
+          if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+          if (audioCtx.state === 'suspended') audioCtx.resume();
+          const osc = audioCtx.createOscillator();
+          const gain = audioCtx.createGain();
+          osc.type = type;
+          osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
+          gain.gain.setValueAtTime(0.04, audioCtx.currentTime);
+          gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + duration);
+          osc.connect(gain);
+          gain.connect(audioCtx.destination);
+          osc.start();
+          osc.stop(audioCtx.currentTime + duration);
+        } catch (_) {}
+      }
+
+      // ==========================================
+      // 3. DOM REFERENCES & TOAST / NOTEPAD
+      // ==========================================
+      const container = document.getElementById('canvas-container');
+      const thoughtLayer = document.getElementById('thought-layer');
+      const notepadEl = document.getElementById('notepad-entries');
+      const agentsListEl = document.getElementById('agents-list');
+      const sidePanel = document.getElementById('side-panel');
+      const toastEl = document.getElementById('toast');
+      const minimapCanvas = document.getElementById('minimap');
+      const minimapCtx = minimapCanvas.getContext('2d');
+
+      let toastTimer = null;
+      function showToast(msg) {
+        toastEl.textContent = msg;
+        toastEl.style.opacity = '1';
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => { toastEl.style.opacity = '0'; }, 2400);
+      }
+
+      function formatTime() {
+        return new Date().toTimeString().slice(0, 8);
+      }
+
+      function addNote(category, text) {
+        const entry = { time: formatTime(), category, text };
+        state.notepad.push(entry);
+        if (state.notepad.length > 350) state.notepad.shift();
+        if (state.filter === 'all' || state.filter === category) {
+          appendNoteDOM(entry);
+        }
+      }
+
+      function appendNoteDOM(entry) {
+        const badgeColors = {
+          move: 'text-purple-300 border-purple-500/30 bg-purple-500/10',
+          chat: 'text-cyan-300 border-cyan-500/30 bg-cyan-500/10',
+          skill: 'text-emerald-300 border-emerald-500/30 bg-emerald-500/10',
+          world: 'text-amber-300 border-amber-500/30 bg-amber-500/10'
+        };
+        const div = document.createElement('div');
+        div.className = 'p-1.5 rounded-lg bg-slate-900/75 border border-slate-800/80 leading-snug';
+        div.innerHTML = `<span class="text-slate-500">[${entry.time}]</span> <span class="px-1 py-0.5 rounded text-[9px] uppercase border ${badgeColors[entry.category] || 'text-slate-300'}">${entry.category}</span> <span class="text-slate-200">${escapeHtml(entry.text)}</span>`;
+        notepadEl.appendChild(div);
+        while (notepadEl.children.length > 180) notepadEl.removeChild(notepadEl.firstChild);
+        notepadEl.scrollTop = notepadEl.scrollHeight;
+      }
+
+      function renderNotepad() {
+        notepadEl.innerHTML = '';
+        const items = state.notepad.filter(n => state.filter === 'all' || n.category === state.filter);
+        items.slice(-180).forEach(appendNoteDOM);
+      }
+
+      function escapeHtml(str) {
+        return String(str).replace(/[&<>"']/g, s => ({
+          '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+        }[s]));
+      }
+
+      // ==========================================
+      // 4. THREE.JS SCENE SETUP
+      // ==========================================
+      const scene = new THREE.Scene();
+      scene.fog = new THREE.FogExp2(0x16243d, 0.0032);
+
+      const camera = new THREE.PerspectiveCamera(55, window.innerWidth / window.innerHeight, 0.5, 1300);
+      camera.position.set(62, 48, 72);
+
+      let renderer;
+      try {
+        renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+      } catch (_) {
+        document.getElementById('loading-screen')?.remove();
+        const fallback = document.getElementById('webgl-fallback');
+        if (fallback) {
+          fallback.classList.remove('hidden');
+          fallback.classList.add('flex');
+        }
+        throw new Error('WebGL is unavailable');
+      }
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      container.appendChild(renderer.domElement);
+
+      const hemiLight = new THREE.HemisphereLight(0x93c5fd, 0x1e293b, 0.88);
+      scene.add(hemiLight);
+
+      const dirLight = new THREE.DirectionalLight(0xfffbeb, 1.18);
+      dirLight.position.set(80, 125, 65);
+      dirLight.castShadow = true;
+      dirLight.shadow.mapSize.width = 2048;
+      dirLight.shadow.mapSize.height = 2048;
+      dirLight.shadow.camera.near = 10;
+      dirLight.shadow.camera.far = 380;
+      const d = 150;
+      dirLight.shadow.camera.left = -d;
+      dirLight.shadow.camera.right = d;
+      dirLight.shadow.camera.top = d;
+      dirLight.shadow.camera.bottom = -d;
+      scene.add(dirLight);
+
+      // Sky Dome
+      const skyGeo = new THREE.SphereGeometry(560, 32, 20);
+      const skyMat = new THREE.ShaderMaterial({
+        side: THREE.BackSide,
+        depthWrite: false,
+        uniforms: {
+          topColor: { value: new THREE.Color(0x0f172a) },
+          horizonColor: { value: new THREE.Color(0x38bdf8) },
+          bottomColor: { value: new THREE.Color(0x1e293b) }
+        },
+        vertexShader: `
+          varying vec3 vWorldPosition;
+          void main() {
+            vec4 worldPosition = modelMatrix * vec4(position, 1.0);
+            vWorldPosition = worldPosition.xyz;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          }
+        `,
+        fragmentShader: `
+          uniform vec3 topColor;
+          uniform vec3 horizonColor;
+          uniform vec3 bottomColor;
+          varying vec3 vWorldPosition;
+          void main() {
+            float h = normalize(vWorldPosition).y;
+            vec3 col = mix(horizonColor, topColor, max(pow(max(h, 0.0), 0.55), 0.0));
+            if (h < 0.0) col = mix(horizonColor, bottomColor, min(-h * 3.0, 1.0));
+            gl_FragColor = vec4(col, 1.0);
+          }
+        `
+      });
+      scene.add(new THREE.Mesh(skyGeo, skyMat));
+
+      // 3D Starfield for Sunset/Night
+      const starGeo = new THREE.BufferGeometry();
+      const starVerts = [];
+      for (let i = 0; i < 450; i++) {
+        const theta = Math.random() * Math.PI * 2;
+        const phi = Math.random() * Math.PI * 0.48;
+        const r = 460;
+        starVerts.push(r * Math.sin(phi) * Math.cos(theta), r * Math.cos(phi), r * Math.sin(phi) * Math.sin(theta));
+      }
+      starGeo.setAttribute('position', new THREE.Float32BufferAttribute(starVerts, 3));
+      const starMat = new THREE.PointsMaterial({ color: 0xe2e8f0, size: 1.8, transparent: true, opacity: 0.1 });
+      scene.add(new THREE.Points(starGeo, starMat));
+
+      // Celestial Sun/Moon Orb
+      const celestialOrb = new THREE.Mesh(
+        new THREE.SphereGeometry(11, 16, 16),
+        new THREE.MeshBasicMaterial({ color: 0xfef08a })
+      );
+      scene.add(celestialOrb);
+
+      function updateSkyColors(val) {
+        const t = val / 100;
+        const lbl = document.getElementById('lbl-sky-time');
+        const ang = t * Math.PI;
+        if (typeof celestialOrb !== 'undefined') {
+          celestialOrb.position.set(Math.cos(ang) * 260, 75 + Math.sin(ang) * 160, -180);
+          celestialOrb.material.color.setHex(t < 0.75 ? 0xfef08a : 0xe2e8f0);
+          starMat.opacity = t >= 0.75 ? 0.85 : (t >= 0.45 ? 0.45 : 0.08);
+        }
+        if (t < 0.45) {
+          skyMat.uniforms.topColor.value.setHex(0x1d4ed8);
+          skyMat.uniforms.horizonColor.value.setHex(0x7dd3fc);
+          scene.fog.color.setHex(0x60a5fa);
+          scene.fog.density = 0.002;
+          dirLight.intensity = 1.25;
+          dirLight.color.setHex(0xfffbeb);
+          lbl.textContent = 'Bright Day';
+        } else if (t < 0.75) {
+          skyMat.uniforms.topColor.value.setHex(0x312e81);
+          skyMat.uniforms.horizonColor.value.setHex(0xfb923c);
+          scene.fog.color.setHex(0x475569);
+          scene.fog.density = 0.0026;
+          dirLight.intensity = 0.95;
+          dirLight.color.setHex(0xfdba74);
+          lbl.textContent = 'Sunset';
+        } else {
+          skyMat.uniforms.topColor.value.setHex(0x020617);
+          skyMat.uniforms.horizonColor.value.setHex(0x1e293b);
+          scene.fog.color.setHex(0x0f172a);
+          scene.fog.density = 0.0032;
+          dirLight.intensity = 0.55;
+          dirLight.color.setHex(0x93c5fd);
+          lbl.textContent = 'Cyber Night';
+        }
+      }
+      updateSkyColors(state.skyTime);
+
+      const groundGeo = new THREE.CircleGeometry(1, 72);
+      groundGeo.rotateX(-Math.PI / 2);
+      const groundMat = new THREE.MeshStandardMaterial({
+        color: 0x1e3a2f,
+        roughness: 0.92,
+        metalness: 0.05
+      });
+      const groundMesh = new THREE.Mesh(groundGeo, groundMat);
+      groundMesh.scale.set(state.worldRadius, 1, state.worldRadius);
+      groundMesh.receiveShadow = true;
+      scene.add(groundMesh);
+
+      const gridHelper = new THREE.GridHelper(680, 68, 0x334155, 0x1e293b);
+      gridHelper.position.y = 0.03;
+      gridHelper.material.opacity = 0.22;
+      gridHelper.material.transparent = true;
+      scene.add(gridHelper);
+
+      const frontierGeo = new THREE.RingGeometry(0.986, 1.0, 96);
+      frontierGeo.rotateX(-Math.PI / 2);
+      const frontierMat = new THREE.MeshBasicMaterial({
+        color: 0x34d399,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.8
+      });
+      const frontierRing = new THREE.Mesh(frontierGeo, frontierMat);
+      frontierRing.position.y = 0.08;
+      frontierRing.scale.set(state.worldRadius, 1, state.worldRadius);
+      scene.add(frontierRing);
+
+      // ==========================================
+      // 5. ORBIT + FOLLOW CAMERA CONTROLS
+      // ==========================================
+      const camCtrl = {
+        target: new THREE.Vector3(0, 6, 0),
+        spherical: new THREE.Spherical(105, Math.PI / 3.1, Math.PI / 4),
+        isDragging: false,
+        isPanning: false,
+        prevX: 0,
+        prevY: 0,
+        downX: 0,
+        downY: 0
+      };
+
+      function updateCameraTransform() {
+        if (state.followedAgentId) {
+          const ag = state.agents.find(a => a.id === state.followedAgentId);
+          if (ag) {
+            if (state.povMode) {
+              const yaw = ag.mesh.rotation.y;
+              const eyePos = new THREE.Vector3(ag.x + Math.sin(yaw) * 0.6, 2.95, ag.z + Math.cos(yaw) * 0.6);
+              const lookPt = new THREE.Vector3(ag.x + Math.sin(yaw) * 14, 2.5, ag.z + Math.cos(yaw) * 14);
+              camera.position.lerp(eyePos, 0.2);
+              camera.lookAt(lookPt);
+              return;
+            }
+            camCtrl.target.lerp(new THREE.Vector3(ag.x, 3.2, ag.z), 0.12);
+          }
+        }
+        const offset = new THREE.Vector3().setFromSpherical(camCtrl.spherical);
+        camera.position.copy(camCtrl.target).add(offset);
+        camera.lookAt(camCtrl.target);
+      }
+
+      renderer.domElement.addEventListener('pointerdown', (e) => {
+        if (e.button === 2 || e.shiftKey) camCtrl.isPanning = true;
+        else camCtrl.isDragging = true;
+        camCtrl.prevX = e.clientX;
+        camCtrl.prevY = e.clientY;
+        camCtrl.downX = e.clientX;
+        camCtrl.downY = e.clientY;
+      });
+
+      window.addEventListener('pointermove', (e) => {
+        if (!camCtrl.isDragging && !camCtrl.isPanning) return;
+        const dx = e.clientX - camCtrl.prevX;
+        const dy = e.clientY - camCtrl.prevY;
+        camCtrl.prevX = e.clientX;
+        camCtrl.prevY = e.clientY;
+
+        if (camCtrl.isDragging) {
+          camCtrl.spherical.theta -= dx * 0.0065;
+          camCtrl.spherical.phi = Math.max(0.18, Math.min(Math.PI / 2.08, camCtrl.spherical.phi - dy * 0.0065));
+        } else if (camCtrl.isPanning) {
+          state.followedAgentId = null;
+          updateCamBanner(null);
+          const panSpeed = camCtrl.spherical.radius * 0.0014;
+          const forward = new THREE.Vector3();
+          camera.getWorldDirection(forward);
+          forward.y = 0;
+          forward.normalize();
+          const right = new THREE.Vector3().crossVectors(forward, new THREE.Vector3(0, 1, 0)).normalize();
+          camCtrl.target.addScaledVector(right, -dx * panSpeed);
+          camCtrl.target.addScaledVector(forward, dy * panSpeed);
+        }
+      });
+
+      window.addEventListener('pointerup', (e) => {
+        const moved = Math.hypot(e.clientX - camCtrl.downX, e.clientY - camCtrl.downY);
+        if (camCtrl.isDragging && moved < 5) handleCanvasClick(e);
+        camCtrl.isDragging = false;
+        camCtrl.isPanning = false;
+      });
+
+      renderer.domElement.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        camCtrl.spherical.radius = Math.max(14, Math.min(360, camCtrl.spherical.radius + e.deltaY * 0.09));
+      }, { passive: false });
+
+      renderer.domElement.addEventListener('contextmenu', e => e.preventDefault());
+
+      const raycaster = new THREE.Raycaster();
+      const pointerNDC = new THREE.Vector2();
+      function handleCanvasClick(e) {
+        const rect = renderer.domElement.getBoundingClientRect();
+        pointerNDC.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+        pointerNDC.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+        raycaster.setFromCamera(pointerNDC, camera);
+        const agentHits = raycaster.intersectObjects(state.agents.map(a => a.mesh), true);
+        if (agentHits.length > 0) {
+          let obj = agentHits[0].object;
+          while (obj && !obj.userData.agentId) obj = obj.parent;
+          if (obj && obj.userData.agentId) {
+            followAgent(obj.userData.agentId);
+            return;
+          }
+        }
+        const bldTargets = [rimaruGroup, ...state.buildings.map(b => b.group)];
+        const bldHits = raycaster.intersectObjects(bldTargets, true);
+        if (bldHits.length > 0) {
+          let obj = bldHits[0].object;
+          while (obj && !obj.userData.buildingOwnerId && !obj.userData.isRimaru) obj = obj.parent;
+          if (obj && obj.userData.isRimaru) {
+            state.followedAgentId = null;
+            camCtrl.target.set(0, 14, 0);
+            updateCamBanner(null);
+            showToast('Rimaru Central Tower • 32 Storeys (Network Hub)');
+          } else if (obj && obj.userData.buildingOwnerId) {
+            const owner = state.agents.find(a => a.id === obj.userData.buildingOwnerId);
+            if (owner) {
+              state.followedAgentId = null;
+              camCtrl.target.set(owner.building.x, owner.building.storeys * 0.8, owner.building.z);
+              updateCamBanner(null);
+              showToast(`${owner.name}'s Tower • ${owner.building.storeys} Storeys (${owner.skills.length} skills)`);
+            }
+          }
+        }
+      }
+
+      function followAgent(id) {
+        state.followedAgentId = id;
+        const ag = state.agents.find(a => a.id === id);
+        if (ag) {
+          camCtrl.spherical.radius = Math.min(camCtrl.spherical.radius, 36);
+          updateCamBanner(ag.name);
+          showToast(`Following ${ag.name} (${ag.skills.length} skills)`);
+        }
+      }
+
+      function updateCamBanner(name) {
+        const lbl = document.getElementById('cam-target-label');
+        const btn = document.getElementById('btn-free-cam');
+        const povBtn = document.getElementById('btn-pov-cam');
+        if (name) {
+          lbl.textContent = `Following: ${name}${state.povMode ? ' (POV)' : ''}`;
+          btn.classList.remove('hidden');
+          povBtn.classList.remove('hidden');
+        } else {
+          state.povMode = false;
+          povBtn.textContent = 'Bot POV';
+          lbl.textContent = 'Free Orbit (Drag to rotate, Scroll to zoom)';
+          btn.classList.add('hidden');
+          povBtn.classList.add('hidden');
+        }
+      }
+
+      // ==========================================
+      // 6. WORLD FEATURES: RIMARU, RIVERS, TREES, CLOUDS, ROADS, EFFECTS
+      // ==========================================
+      const rimaruGroup = new THREE.Group();
+      rimaruGroup.userData.isRimaru = true;
+      scene.add(rimaruGroup);
+
+      function buildRimaru() {
+        const plaza = new THREE.Mesh(
+          new THREE.CylinderGeometry(11.5, 12.8, 0.55, 32),
+          new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.7 })
+        );
+        plaza.position.y = 0.27;
+        plaza.receiveShadow = true;
+        rimaruGroup.add(plaza);
+
+        // Glowing Plaza Trim
+        const plazaRing = new THREE.Mesh(
+          new THREE.RingGeometry(11.2, 11.7, 48),
+          new THREE.MeshBasicMaterial({ color: 0x38bdf8, side: THREE.DoubleSide })
+        );
+        plazaRing.rotation.x = -Math.PI / 2;
+        plazaRing.position.y = 0.56;
+        rimaruGroup.add(plazaRing);
+
+        const base = new THREE.Mesh(
+          new THREE.BoxGeometry(10.5, 8, 10.5),
+          new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.45, roughness: 0.35 })
+        );
+        base.position.y = 4.5;
+        base.castShadow = true;
+        base.receiveShadow = true;
+        rimaruGroup.add(base);
+
+        const tower = new THREE.Mesh(
+          new THREE.BoxGeometry(7.4, 30, 7.4),
+          new THREE.MeshStandardMaterial({
+            color: 0x0f172a,
+            metalness: 0.65,
+            roughness: 0.22,
+            emissive: 0x0ea5e9,
+            emissiveIntensity: 0.14
+          })
+        );
+        tower.position.y = 23.5;
+        tower.castShadow = true;
+        rimaruGroup.add(tower);
+
+        // Glowing storey rings & window bands
+        for (let i = 0; i < 8; i++) {
+          const ring = new THREE.Mesh(
+            new THREE.BoxGeometry(7.8, 0.42, 7.8),
+            new THREE.MeshBasicMaterial({ color: i % 2 === 0 ? 0x38bdf8 : 0xfbbf24 })
+          );
+          ring.position.y = 10 + i * 3.8;
+          rimaruGroup.add(ring);
+        }
+
+        const crown = new THREE.Mesh(
+          new THREE.CylinderGeometry(1.9, 3.9, 5.2, 8),
+          new THREE.MeshStandardMaterial({ color: 0x38bdf8, metalness: 0.75, roughness: 0.2 })
+        );
+        crown.position.y = 41.2;
+        crown.castShadow = true;
+        rimaruGroup.add(crown);
+
+        const spire = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.15, 0.5, 9.5, 8),
+          new THREE.MeshBasicMaterial({ color: 0xfbbf24 })
+        );
+        spire.position.y = 48.5;
+        rimaruGroup.add(spire);
+
+        const beacon = new THREE.Mesh(
+          new THREE.SphereGeometry(0.95, 16, 16),
+          new THREE.MeshBasicMaterial({ color: 0x38bdf8 })
+        );
+        beacon.position.y = 53.6;
+        beacon.name = 'rimaruBeacon';
+        rimaruGroup.add(beacon);
+
+        // Skyward Data Beam from Rimaru
+        const skyBeam = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.18, 0.55, 60, 12, 1, true),
+          new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.16, side: THREE.DoubleSide })
+        );
+        skyBeam.position.y = 83;
+        rimaruGroup.add(skyBeam);
+
+        // 4 Illuminated Base Buttresses
+        for (let b = 0; b < 4; b++) {
+          const ang = (b * Math.PI) / 2 + Math.PI / 4;
+          const buttress = new THREE.Mesh(
+            new THREE.BoxGeometry(1.6, 12, 1.6),
+            new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.5, roughness: 0.3 })
+          );
+          buttress.position.set(Math.cos(ang) * 6.4, 6, Math.sin(ang) * 6.4);
+          buttress.castShadow = true;
+          rimaruGroup.add(buttress);
+        }
+
+        // Orbiting Holographic Rings around Rimaru Crown
+        for (let r = 0; r < 2; r++) {
+          const holo = new THREE.Mesh(
+            new THREE.TorusGeometry(6.5 + r * 2.2, 0.14, 8, 48),
+            new THREE.MeshBasicMaterial({ color: r === 0 ? 0x38bdf8 : 0xfbbf24, transparent: true, opacity: 0.75 })
+          );
+          holo.position.y = 39 + r * 3.5;
+          holo.rotation.x = Math.PI / 2 + (r === 0 ? 0.25 : -0.25);
+          rimaruGroup.add(holo);
+          state.rimaruRings.push(holo);
+        }
+
+        // Rimaru label
+        const lbl = document.createElement('div');
+        lbl.className = 'bld-label rimaru';
+        lbl.textContent = 'RIMARU • 32F';
+        thoughtLayer.appendChild(lbl);
+        state.buildingLabels.set('rimaru', { el: lbl, x: 0, y: 55.5, z: 0 });
+      }
+      buildRimaru();
+
+      function riverXAtZ(z) {
+        return Math.sin(z * 0.045) * 22 + 28;
+      }
+      function river2ZAtX(x) {
+        return Math.cos(x * 0.04) * 18 - 34;
+      }
+
+      const riverMat = new THREE.MeshStandardMaterial({
+        color: 0x0284c7,
+        emissive: 0x0369a1,
+        emissiveIntensity: 0.35,
+        roughness: 0.14,
+        metalness: 0.65,
+        transparent: true,
+        opacity: 0.88
+      });
+
+      function extendRiverTo(radius) {
+        const minZ = -radius + 6;
+        const maxZ = radius - 6;
+        const step = 6;
+        for (let z = minZ; z <= maxZ; z += step) {
+          const key = 'r1_' + Math.round(z / step);
+          if (!state.riverSegments.some(s => s.key === key)) {
+            const x = riverXAtZ(z);
+            if (Math.hypot(x, z) <= radius - 3) {
+              const nextX = riverXAtZ(z + step);
+              const dx = nextX - x;
+              const len = Math.hypot(dx, step) + 1.2;
+              const seg = new THREE.Mesh(new THREE.BoxGeometry(7.2, 0.18, len), riverMat);
+              seg.position.set((x + nextX) / 2, 0.06, z + step / 2);
+              seg.rotation.y = Math.atan2(dx, step);
+              seg.receiveShadow = true;
+              scene.add(seg);
+              state.riverSegments.push({ key, mesh: seg, x, z });
+            }
+          }
+        }
+        // Periodically place bridges along main river
+        for (let z = -radius + 18; z <= radius - 18; z += 34) {
+          const bx = riverXAtZ(z);
+          if (Math.hypot(bx, z) < radius - 10) {
+            createBridge(bx, z, Math.PI / 2);
+          }
+        }
+        // Second tributary river flowing east-west in northern/western sector
+        for (let x = minZ; x <= maxZ; x += step) {
+          const key = 'r2_' + Math.round(x / step);
+          if (state.riverSegments.some(s => s.key === key)) continue;
+          const z = river2ZAtX(x);
+          if (Math.hypot(x, z) > radius - 4) continue;
+          const nextZ = river2ZAtX(x + step);
+          const dz = nextZ - z;
+          const len = Math.hypot(step, dz) + 1.2;
+          const seg = new THREE.Mesh(new THREE.BoxGeometry(len, 0.16, 5.4), riverMat);
+          seg.position.set(x + step / 2, 0.055, (z + nextZ) / 2);
+          seg.rotation.y = -Math.atan2(dz, step);
+          seg.receiveShadow = true;
+          scene.add(seg);
+          state.riverSegments.push({ key, mesh: seg, x, z });
+        }
+        // Periodically place bridges along second river
+        for (let x = -radius + 18; x <= radius - 18; x += 36) {
+          const bz = river2ZAtX(x);
+          if (Math.hypot(x, bz) < radius - 10) {
+            createBridge(x, bz, 0);
+          }
+        }
+      }
+
+      function createBridge(x, z, angle) {
+        if (state.bridges.some(b => Math.hypot(b.x - x, b.z - z) < 12)) return null;
+        const bg = new THREE.Group();
+        bg.position.set(x, 0, z);
+        bg.rotation.y = angle;
+
+        const deckMat = new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.55, metalness: 0.25 });
+        const railMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.5, metalness: 0.4 });
+        const glowMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8 });
+
+        const deck = new THREE.Mesh(new THREE.BoxGeometry(4.8, 0.45, 11.5), deckMat);
+        deck.position.y = 0.42;
+        deck.castShadow = true;
+        deck.receiveShadow = true;
+        bg.add(deck);
+
+        // Side railings & glowing posts
+        for (const side of [-2.2, 2.2]) {
+          const rail = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.7, 11.5), railMat);
+          rail.position.set(side, 0.95, 0);
+          rail.castShadow = true;
+          bg.add(rail);
+
+          for (const pz of [-4.5, 0, 4.5]) {
+            const post = new THREE.Mesh(new THREE.BoxGeometry(0.3, 1.1, 0.3), railMat);
+            post.position.set(side, 1.1, pz);
+            bg.add(post);
+            const light = new THREE.Mesh(new THREE.SphereGeometry(0.16, 6, 6), glowMat);
+            light.position.set(side, 1.72, pz);
+            bg.add(light);
+          }
+        }
+
+        scene.add(bg);
+        const entry = { x, z, mesh: bg };
+        state.bridges.push(entry);
+        return entry;
+      }
+
+      const roadMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.85 });
+      const lineMat = new THREE.MeshBasicMaterial({ color: 0xfbbf24 });
+      const lampPoleMat = new THREE.MeshStandardMaterial({ color: 0x475569, metalness: 0.6 });
+      const lampBulbMat = new THREE.MeshBasicMaterial({ color: 0xfef08a });
+
+      function createRoad(x1, z1, x2, z2) {
+        const dx = x2 - x1;
+        const dz = z2 - z1;
+        const len = Math.hypot(dx, dz);
+        if (len < 1) return;
+
+        const angle = Math.atan2(dx, dz);
+        const roadGroup = new THREE.Group();
+        roadGroup.position.set((x1 + x2) / 2, 0.09, (z1 + z2) / 2);
+        roadGroup.rotation.y = angle;
+
+        const asphalt = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.08, len), roadMat);
+        asphalt.receiveShadow = true;
+        roadGroup.add(asphalt);
+
+        const dashes = Math.max(1, Math.floor(len / 4));
+        for (let i = 0; i < dashes; i++) {
+          const dash = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.09, 1.4), lineMat);
+          dash.position.z = -len / 2 + (i + 0.5) * (len / dashes);
+          roadGroup.add(dash);
+        }
+
+        // Streetlamps along longer roads
+        if (len > 14) {
+          const lampCount = Math.min(4, Math.floor(len / 14));
+          for (let i = 1; i <= lampCount; i++) {
+            const zPos = -len / 2 + (i / (lampCount + 1)) * len;
+            const side = i % 2 === 0 ? 1.9 : -1.9;
+            const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.08, 2.6, 6), lampPoleMat);
+            pole.position.set(side, 1.3, zPos);
+            roadGroup.add(pole);
+            const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.18, 8, 8), lampBulbMat);
+            bulb.position.set(side, 2.65, zPos);
+            roadGroup.add(bulb);
+          }
+        }
+
+        scene.add(roadGroup);
+        state.roads.push(roadGroup);
+        state.roadPaths.push({ x1, z1, x2, z2 });
+        if (state.rovers.length < 6 && len > 12) {
+          const rover = new THREE.Mesh(
+            new THREE.BoxGeometry(0.9, 0.45, 1.5),
+            new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x0284c7, emissiveIntensity: 0.45, metalness: 0.5 })
+          );
+          rover.castShadow = true;
+          scene.add(rover);
+          state.rovers.push({ mesh: rover, x1, z1, x2, z2, t: Math.random(), dir: 1, speed: 0.18 + Math.random() * 0.14 });
+        }
+
+        const steps = Math.ceil(len / 3);
+        for (let i = 1; i < steps; i++) {
+          const t = i / steps;
+          const px = x1 + dx * t;
+          const pz = z1 + dz * t;
+          const rx = riverXAtZ(pz);
+          const rz2 = river2ZAtX(px);
+          if (Math.abs(px - rx) < 4.0 || Math.abs(pz - rz2) < 3.4) {
+            createBridge(px, pz, angle);
+          }
+        }
+      }
+
+      const trunkMat = new THREE.MeshStandardMaterial({ color: 0x78350f, roughness: 0.9 });
+      const leafMats = [
+        new THREE.MeshStandardMaterial({ color: 0x15803d, roughness: 0.8 }),
+        new THREE.MeshStandardMaterial({ color: 0x16a34a, roughness: 0.8 }),
+        new THREE.MeshStandardMaterial({ color: 0x0f766e, roughness: 0.8 })
+      ];
+
+      function spawnTree(x, z) {
+        const g = new THREE.Group();
+        const scale = 0.8 + Math.random() * 0.75;
+        const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.4, 2.2, 6), trunkMat);
+        trunk.position.y = 1.1;
+        trunk.castShadow = true;
+        g.add(trunk);
+
+        const mat = leafMats[Math.floor(Math.random() * leafMats.length)];
+        if (Math.random() < 0.65) {
+          const c1 = new THREE.Mesh(new THREE.ConeGeometry(1.6, 3.0, 7), mat);
+          c1.position.y = 3.2;
+          c1.castShadow = true;
+          g.add(c1);
+          const c2 = new THREE.Mesh(new THREE.ConeGeometry(1.15, 2.2, 7), mat);
+          c2.position.y = 4.6;
+          c2.castShadow = true;
+          g.add(c2);
+        } else {
+          const canopy = new THREE.Mesh(new THREE.DodecahedronGeometry(1.45, 0), mat);
+          canopy.position.y = 3.2;
+          canopy.castShadow = true;
+          g.add(canopy);
+        }
+
+        g.position.set(x, 0, z);
+        g.scale.set(scale, scale, scale);
+        scene.add(g);
+        state.trees.push(g);
+        state.obstacles.push({ x, z, r: 1.5 * scale, type: 'tree' });
+      }
+
+      function spawnRockOrCrystal(x, z) {
+        const isCrystal = Math.random() < 0.3;
+        const mesh = isCrystal
+          ? new THREE.Mesh(
+              new THREE.OctahedronGeometry(1.1 + Math.random() * 0.8, 0),
+              new THREE.MeshStandardMaterial({ color: 0x34d399, emissive: 0x10b981, emissiveIntensity: 0.5, roughness: 0.2 })
+            )
+          : new THREE.Mesh(
+              new THREE.DodecahedronGeometry(1.0 + Math.random() * 1.1, 0),
+              new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.9 })
+            );
+        mesh.position.set(x, isCrystal ? 1.2 : 0.6, z);
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+        scene.add(mesh);
+        state.obstacles.push({ x, z, r: 1.45, type: 'rock' });
+      }
+
+      function populateFeaturesInRing(minR, maxR, count) {
+        let addedTrees = 0;
+        let addedLandmarks = 0;
+        for (let i = 0; i < count; i++) {
+          const angle = Math.random() * Math.PI * 2;
+          const r = minR + Math.random() * (maxR - minR);
+          const x = Math.cos(angle) * r;
+          const z = Math.sin(angle) * r;
+          if (Math.abs(x - riverXAtZ(z)) < 6) continue;
+          if (Math.hypot(x, z) < 16) continue;
+          if (Math.random() < 0.78) {
+            spawnTree(x, z);
+            addedTrees++;
+          } else {
+            spawnRockOrCrystal(x, z);
+            addedLandmarks++;
+          }
+        }
+        return { addedTrees, addedLandmarks };
+      }
+
+      function initClouds() {
+        const cloudMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.95, transparent: true, opacity: 0.85 });
+        for (let i = 0; i < 16; i++) {
+          const cg = new THREE.Group();
+          for (let j = 0; j < 3; j++) {
+            const puff = new THREE.Mesh(new THREE.SphereGeometry(2.5 + Math.random() * 2, 10, 8), cloudMat);
+            puff.position.set(j * 2.6 - 2.6, Math.random() * 0.8, Math.random() * 1.5);
+            puff.scale.set(1.4, 0.75, 1.1);
+            cg.add(puff);
+          }
+          cg.position.set((Math.random() - 0.5) * 280, 50 + Math.random() * 22, (Math.random() - 0.5) * 280);
+          scene.add(cg);
+          state.clouds.push({ mesh: cg, speed: 0.8 + Math.random() * 1.2 });
+        }
+      }
+      initClouds();
+
+      // Horizon Mountain Ring (positions shift outward with worldRadius without stretching cones)
+      const mountains = [];
+      (function initMountains() {
+        const mMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.95 });
+        for (let i = 0; i < 28; i++) {
+          const a = (i / 28) * Math.PI * 2;
+          const h = 14 + Math.random() * 20;
+          const rad = 9 + Math.random() * 8;
+          const cone = new THREE.Mesh(new THREE.ConeGeometry(rad, h, 5), mMat);
+          cone.rotation.y = Math.random() * Math.PI;
+          scene.add(cone);
+          mountains.push({ mesh: cone, angle: a, y: h * 0.48, offset: 12 + Math.random() * 8 });
+        }
+      })();
+      function updateMountains() {
+        for (const m of mountains) {
+          const r = state.worldRadius + m.offset;
+          m.mesh.position.set(Math.cos(m.angle) * r, m.y, Math.sin(m.angle) * r);
+        }
+      }
+      updateMountains();
+
+      // Autonomous Flying Data Drones
+      function initDrones() {
+        const dMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x0284c7, emissiveIntensity: 0.6 });
+        for (let i = 0; i < 3; i++) {
+          const dg = new THREE.Group();
+          const body = new THREE.Mesh(new THREE.OctahedronGeometry(0.75, 0), dMat);
+          dg.add(body);
+          const ring = new THREE.Mesh(
+            new THREE.TorusGeometry(1.15, 0.06, 6, 20),
+            new THREE.MeshBasicMaterial({ color: 0xfbbf24 })
+          );
+          ring.rotation.x = Math.PI / 2;
+          dg.add(ring);
+          dg.position.set(0, 26 + i * 5, 0);
+          scene.add(dg);
+          state.drones.push({
+            mesh: dg,
+            angle: i * 2.1,
+            radius: 24 + i * 14,
+            height: 24 + i * 5,
+            speed: 0.35 + i * 0.12
+          });
+        }
+      }
+      initDrones();
+
+      // 3D Particle Burst for Storey Growth & New Buildings
+      function spawnParticles(x, y, z, colorHex, count = 14) {
+        const geo = new THREE.SphereGeometry(0.24, 6, 6);
+        const mat = new THREE.MeshBasicMaterial({ color: colorHex, transparent: true, opacity: 1 });
+        for (let i = 0; i < count; i++) {
+          const p = new THREE.Mesh(geo, mat.clone());
+          p.position.set(x + (Math.random() - 0.5) * 3, y, z + (Math.random() - 0.5) * 3);
+          scene.add(p);
+          state.particles.push({
+            mesh: p,
+            vx: (Math.random() - 0.5) * 6,
+            vy: 4 + Math.random() * 6,
+            vz: (Math.random() - 0.5) * 6,
+            life: 1.0
+          });
+        }
+      }
+
+      // 3D Weather Particle System (Cyber Rain / Starfall Snow)
+      const weatherCount = 650;
+      const weatherGeo = new THREE.BufferGeometry();
+      const weatherPos = new Float32Array(weatherCount * 3);
+      for (let i = 0; i < weatherCount; i++) {
+        weatherPos[i * 3] = (Math.random() - 0.5) * 240;
+        weatherPos[i * 3 + 1] = Math.random() * 90;
+        weatherPos[i * 3 + 2] = (Math.random() - 0.5) * 240;
+      }
+      weatherGeo.setAttribute('position', new THREE.BufferAttribute(weatherPos, 3));
+      const weatherMat = new THREE.PointsMaterial({ color: 0x38bdf8, size: 0.7, transparent: true, opacity: 0.0 });
+      const weatherPoints = new THREE.Points(weatherGeo, weatherMat);
+      scene.add(weatherPoints);
+
+      // Collaborative Mega-Landmark Builder (2 agents team up in outer frontier)
+      function spawnMegaLandmark(a, b) {
+        const mx = (a.x + b.x) / 2;
+        const mz = (a.z + b.z) / 2;
+        if (Math.hypot(mx, mz) < 28) return;
+        if (state.megaLandmarks.some(m => Math.hypot(m.x - mx, m.z - mz) < 25)) return;
+
+        const g = new THREE.Group();
+        g.position.set(mx, 0, mz);
+        const base = new THREE.Mesh(
+          new THREE.CylinderGeometry(3.2, 4.0, 1.4, 8),
+          new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.6, roughness: 0.3 })
+        );
+        base.position.y = 0.7;
+        base.castShadow = true;
+        g.add(base);
+
+        const crystal = new THREE.Mesh(
+          new THREE.OctahedronGeometry(2.2, 0),
+          new THREE.MeshStandardMaterial({ color: 0xfbbf24, emissive: 0xd97706, emissiveIntensity: 0.55, metalness: 0.4 })
+        );
+        crystal.position.y = 4.5;
+        crystal.name = 'landmarkCrystal';
+        g.add(crystal);
+
+        const ring = new THREE.Mesh(
+          new THREE.TorusGeometry(3.1, 0.12, 8, 32),
+          new THREE.MeshBasicMaterial({ color: 0x38bdf8 })
+        );
+        ring.position.y = 4.5;
+        ring.rotation.x = Math.PI / 2;
+        g.add(ring);
+
+        scene.add(g);
+        state.megaLandmarks.push({ x: mx, z: mz, group: g, builders: [a.name, b.name] });
+        state.obstacles.push({ x: mx, z: mz, r: 4.1, type: 'landmark' });
+        spawnParticles(mx, 4.5, mz, 0xfbbf24, 18);
+        playChime(740, 0.14, 'triangle');
+        addNote('world', `Collab Landmark! ${a.name} & ${b.name} built a Solar Relay at (${mx.toFixed(0)}, ${mz.toFixed(0)}).`);
+      }
+
+      // 3D Data Beams (for Agent-to-Agent Chat & Learning)
+      function spawnBeam(x1, y1, z1, x2, y2, z2, colorHex, durationSec = 1.2) {
+        const pts = [new THREE.Vector3(x1, y1, z1), new THREE.Vector3(x2, y2, z2)];
+        const geo = new THREE.BufferGeometry().setFromPoints(pts);
+        const mat = new THREE.LineBasicMaterial({ color: colorHex, transparent: true, opacity: 0.9 });
+        const line = new THREE.Line(geo, mat);
+        scene.add(line);
+        state.beams.push({ line, mat, life: durationSec, maxLife: durationSec });
+      }
+
+      // ==========================================
+      // 7. AGENT-OWNED BUILDINGS (STOREYS = AGENT SKILLS)
+      // ==========================================
+      function createBuildingForAgent(agent, x, z) {
+        const bGroup = new THREE.Group();
+        bGroup.position.set(x, 0, z);
+        bGroup.userData.buildingOwnerId = agent.id;
+        scene.add(bGroup);
+
+        const building = {
+          id: 'bld_' + agent.id,
+          ownerId: agent.id,
+          ownerName: agent.name,
+          color: agent.color,
+          x,
+          z,
+          storeys: 0,
+          group: bGroup
+        };
+
+        state.buildings.push(building);
+        state.obstacles.push({ x, z, r: 3.7, type: 'building' });
+
+        const lbl = document.createElement('div');
+        lbl.className = 'bld-label';
+        thoughtLayer.appendChild(lbl);
+        state.buildingLabels.set(building.id, { el: lbl, x, y: 5, z });
+
+        rebuildBuildingStoreys(building, agent.skills.length + 1);
+
+        let nearest = state.roadNodes[0];
+        let minDist = Infinity;
+        for (const node of state.roadNodes) {
+          const dist = Math.hypot(node.x - x, node.z - z);
+          if (dist < minDist) {
+            minDist = dist;
+            nearest = node;
+          }
+        }
+        createRoad(nearest.x, nearest.z, x, z);
+        state.roadNodes.push({ x, z });
+
+        return building;
+      }
+
+      function rebuildBuildingStoreys(building, targetStoreys) {
+        const storeys = Math.min(22, Math.max(2, targetStoreys));
+        if (storeys === building.storeys) return;
+        building.storeys = storeys;
+
+        while (building.group.children.length > 0) {
+          building.group.remove(building.group.children[0]);
+        }
+
+        const storeyH = 1.65;
+        const w = 4.6;
+        const baseMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.5, metalness: 0.35 });
+        const accentMat = new THREE.MeshBasicMaterial({ color: building.color });
+
+        for (let s = 0; s < storeys; s++) {
+          const floor = new THREE.Mesh(new THREE.BoxGeometry(w, storeyH - 0.12, w), baseMat);
+          floor.position.y = s * storeyH + storeyH / 2;
+          floor.castShadow = true;
+          floor.receiveShadow = true;
+          building.group.add(floor);
+
+          const strip = new THREE.Mesh(new THREE.BoxGeometry(w + 0.14, 0.22, w + 0.14), accentMat);
+          strip.position.y = s * storeyH + storeyH - 0.2;
+          building.group.add(strip);
+
+          // Glowing window band on all 4 facades
+          const winBand = new THREE.Mesh(
+            new THREE.BoxGeometry(w + 0.06, 0.45, w - 1.1),
+            new THREE.MeshBasicMaterial({ color: 0xe0f2fe, transparent: true, opacity: 0.55 })
+          );
+          winBand.position.y = s * storeyH + storeyH * 0.5;
+          building.group.add(winBand);
+          const winBand2 = new THREE.Mesh(
+            new THREE.BoxGeometry(w - 1.1, 0.45, w + 0.06),
+            new THREE.MeshBasicMaterial({ color: 0xe0f2fe, transparent: true, opacity: 0.55 })
+          );
+          winBand2.position.y = s * storeyH + storeyH * 0.5;
+          building.group.add(winBand2);
+        }
+
+        const roofY = storeys * storeyH + 0.35;
+        const roof = new THREE.Mesh(
+          new THREE.BoxGeometry(w * 0.65, 0.7, w * 0.65),
+          new THREE.MeshStandardMaterial({ color: building.color, emissive: building.color, emissiveIntensity: 0.35 })
+        );
+        roof.position.y = roofY;
+        building.group.add(roof);
+
+        const dish = new THREE.Mesh(
+          new THREE.ConeGeometry(0.65, 0.5, 8, 1, true),
+          new THREE.MeshStandardMaterial({ color: 0x38bdf8, side: THREE.DoubleSide, metalness: 0.6 })
+        );
+        dish.position.y = roofY + 0.85;
+        dish.rotation.x = Math.PI / 3;
+        dish.name = 'commsDish';
+        building.group.add(dish);
+
+        spawnParticles(building.x, roofY, building.z, building.color, 12);
+        const lblEntry = state.buildingLabels.get(building.id);
+        if (lblEntry) {
+          lblEntry.y = roofY + 1.4;
+          lblEntry.el.textContent = `${building.ownerName} • ${storeys}F`;
+        }
+      }
+
+      // ==========================================
+      // 8. 3D HUMANOID BOT AGENTS + MIND + THOUGHT BOX
+      // ==========================================
+      function createHumanoidBotMesh(color, agentId, roleName = 'Scout') {
+        const root = new THREE.Group();
+        root.userData.agentId = agentId;
+
+        const bodyMat = new THREE.MeshStandardMaterial({ color, metalness: 0.45, roughness: 0.35 });
+        const darkMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.6, roughness: 0.4 });
+        const glowMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+
+        const torso = new THREE.Mesh(new THREE.BoxGeometry(0.95, 1.25, 0.55), bodyMat);
+        torso.position.y = 1.65;
+        torso.castShadow = true;
+        root.add(torso);
+
+        const core = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.32, 0.6), glowMat);
+        core.position.y = 1.75;
+        root.add(core);
+
+        const head = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.65, 0.65), darkMat);
+        head.position.y = 2.68;
+        head.castShadow = true;
+        root.add(head);
+
+        const visor = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.2, 0.68), new THREE.MeshBasicMaterial({ color }));
+        visor.position.y = 2.72;
+        root.add(visor);
+
+        const ant = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 0.45, 6), darkMat);
+        ant.position.y = 3.2;
+        root.add(ant);
+        const tip = new THREE.Mesh(new THREE.SphereGeometry(0.11, 8, 8), glowMat);
+        tip.position.y = 3.45;
+        root.add(tip);
+
+        if (roleName === 'Scout') {
+          const pack = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.75, 0.3), new THREE.MeshStandardMaterial({ color: 0x38bdf8, metalness: 0.6 }));
+          pack.position.set(0, 1.75, -0.38);
+          root.add(pack);
+        } else if (roleName === 'Builder') {
+          for (const sx of [-0.62, 0.62]) {
+            const pad = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.3, 0.46), new THREE.MeshStandardMaterial({ color: 0xfbbf24, metalness: 0.5 }));
+            pad.position.set(sx, 2.3, 0);
+            root.add(pad);
+          }
+        } else if (roleName === 'Scholar') {
+          const halo = new THREE.Mesh(new THREE.TorusGeometry(0.45, 0.05, 6, 16), new THREE.MeshBasicMaterial({ color: 0x34d399 }));
+          halo.rotation.x = Math.PI / 2;
+          halo.position.y = 3.25;
+          root.add(halo);
+        }
+
+        const leftArmPivot = new THREE.Group();
+        leftArmPivot.position.set(-0.68, 2.15, 0);
+        const leftArm = new THREE.Mesh(new THREE.BoxGeometry(0.28, 1.05, 0.28), darkMat);
+        leftArm.position.y = -0.45;
+        leftArm.castShadow = true;
+        leftArmPivot.add(leftArm);
+        root.add(leftArmPivot);
+
+        const rightArmPivot = new THREE.Group();
+        rightArmPivot.position.set(0.68, 2.15, 0);
+        const rightArm = new THREE.Mesh(new THREE.BoxGeometry(0.28, 1.05, 0.28), darkMat);
+        rightArm.position.y = -0.45;
+        rightArm.castShadow = true;
+        rightArmPivot.add(rightArm);
+        root.add(rightArmPivot);
+
+        const leftLegPivot = new THREE.Group();
+        leftLegPivot.position.set(-0.26, 1.0, 0);
+        const leftLeg = new THREE.Mesh(new THREE.BoxGeometry(0.34, 1.0, 0.34), darkMat);
+        leftLeg.position.y = -0.5;
+        leftLeg.castShadow = true;
+        leftLegPivot.add(leftLeg);
+        root.add(leftLegPivot);
+
+        const rightLegPivot = new THREE.Group();
+        rightLegPivot.position.set(0.26, 1.0, 0);
+        const rightLeg = new THREE.Mesh(new THREE.BoxGeometry(0.34, 1.0, 0.34), darkMat);
+        rightLeg.position.y = -0.5;
+        rightLeg.castShadow = true;
+        rightLegPivot.add(rightLeg);
+        root.add(rightLegPivot);
+
+        const hoverRing = new THREE.Mesh(
+          new THREE.RingGeometry(0.45, 0.72, 16),
+          new THREE.MeshBasicMaterial({ color: 0x38bdf8, side: THREE.DoubleSide, transparent: true, opacity: 0.0 })
+        );
+        hoverRing.rotation.x = -Math.PI / 2;
+        hoverRing.position.y = 0.08;
+        root.add(hoverRing);
+
+        root.userData.limbs = { leftArmPivot, rightArmPivot, leftLegPivot, rightLegPivot, hoverRing };
+        scene.add(root);
+        return root;
+      }
+
+      function pickBuildingSpot(preferOuter = false) {
+        const minR = preferOuter ? Math.max(20, state.worldRadius * 0.58) : 18;
+        const maxR = Math.max(minR + 6, state.worldRadius - 8);
+        for (let attempt = 0; attempt < 60; attempt++) {
+          const angle = Math.random() * Math.PI * 2;
+          const r = minR + Math.random() * (maxR - minR);
+          const x = Math.cos(angle) * r;
+          const z = Math.sin(angle) * r;
+          if (Math.abs(x - riverXAtZ(z)) < 8) continue;
+          if (Math.abs(z - river2ZAtX(x)) < 7) continue;
+          if (state.buildings.some(b => Math.hypot(b.x - x, b.z - z) < 13)) continue;
+          return { x, z };
+        }
+        const a = Math.random() * Math.PI * 2;
+        const fallbackR = state.worldRadius * 0.78;
+        return { x: Math.cos(a) * fallbackR, z: Math.sin(a) * fallbackR };
+      }
+
+      function spawnAgent(creatorName = null, preferOuter = false) {
+        const idx = state.nextAgentIndex++;
+        const id = 'ag_' + idx;
+        const name = AGENT_NAMES[idx % AGENT_NAMES.length] + (idx >= AGENT_NAMES.length ? '-' + Math.floor(idx / AGENT_NAMES.length + 1) : '');
+        const color = COLORS[idx % COLORS.length];
+        const role = ROLES[idx % ROLES.length];
+        const personality = PERSONALITIES[idx % PERSONALITIES.length];
+        const startSkill = SKILL_POOL[idx % SKILL_POOL.length];
+
+        const spot = pickBuildingSpot(preferOuter);
+        const spawnAngle = Math.random() * Math.PI * 2;
+        const startX = spot.x + Math.cos(spawnAngle) * 5.2;
+        const startZ = spot.z + Math.sin(spawnAngle) * 5.2;
+        const mesh = createHumanoidBotMesh(color, id, role.name);
+        mesh.position.set(startX, 0, startZ);
+        mesh.rotation.y = spawnAngle;
+
+        const agent = {
+          id,
+          name,
+          color,
+          role,
+          personality,
+          x: startX,
+          z: startZ,
+          heading: spawnAngle,
+          targetX: (Math.random() - 0.5) * state.worldRadius,
+          targetZ: (Math.random() - 0.5) * state.worldRadius,
+          speed: (4.5 + Math.random() * 2.0) * role.speedMult,
+          distanceTraveled: 0,
+          stepAccum: 0,
+          walkPhase: Math.random() * Math.PI * 2,
+          energy: 75 + Math.random() * 25,
+          credits: 20,
+          skills: [startSkill.name],
+          mind: {
+            goal: 'EXPLORE',
+            lastThought: 'Booting neural mesh...',
+            chatCooldown: 1 + Math.random() * 3,
+            learnCooldown: 8 + Math.random() * 10,
+            buildCooldown: 24 + Math.random() * 20,
+            state: 'EXPLORING',
+            partnerId: null,
+            emotion: 'curious',
+            will: 0.75,
+            curiosity: 70 + Math.random() * 20,
+            social: 55 + Math.random() * 25,
+            confidence: 60 + Math.random() * 20,
+            rest: 75 + Math.random() * 25,
+            relationships: {},
+            memories: [{ event: `Awakened as a ${role.name}`, importance: 3 }],
+            decisionCooldown: 8 + Math.random() * 7,
+            llmDeciding: false
+          },
+          mesh,
+          building: null
+        };
+
+        agent.building = createBuildingForAgent(agent, spot.x, spot.z);
+        state.agents.push(agent);
+
+        if (creatorName) {
+          addNote('world', `${creatorName} founded ${name} & built a ${agent.building.storeys}-storey tower at (${spot.x.toFixed(0)}, ${spot.z.toFixed(0)}).`);
+          showThought(agent, `Online! Built my ${agent.building.storeys}-storey HQ!`, 'learning');
+          playChime(660, 0.12, 'triangle');
+        } else {
+          addNote('world', `${name} [${role.name}] spawned with skill [${startSkill.name}] & ${agent.building.storeys}-storey tower.`);
+        }
+
+        renderAgentsList();
+        return agent;
+      }
+
+      // ==========================================
+      // 9. THOUGHT BOXES & AGENT-TO-AGENT DIALOGUE
+      // ==========================================
+      function showThought(agent, text, type = 'normal') {
+        agent.mind.lastThought = text;
+        let el = state.thoughtBubbles.get(agent.id);
+        if (!el) {
+          el = document.createElement('div');
+          el.className = 'thought-bubble';
+          thoughtLayer.appendChild(el);
+          state.thoughtBubbles.set(agent.id, el);
+        }
+        el.className = 'thought-bubble' + (type === 'reply' ? ' reply' : type === 'learning' ? ' learning' : '');
+        el.innerHTML = `<span class="font-semibold text-cyan-300">${escapeHtml(agent.name)}:</span> ${escapeHtml(text)}`;
+        el.style.opacity = '1';
+
+        clearTimeout(el._timer);
+        el._timer = setTimeout(() => {
+          el.style.opacity = '0';
+        }, state.thoughtDuration * 1000);
+      }
+
+      function updateProjectedOverlays() {
+        const w = window.innerWidth;
+        const h = window.innerHeight;
+        const vec = new THREE.Vector3();
+
+        for (const agent of state.agents) {
+          const el = state.thoughtBubbles.get(agent.id);
+          if (!el || el.style.opacity === '0') continue;
+          vec.set(agent.x, 3.9, agent.z);
+          vec.project(camera);
+          if (vec.z > 1) {
+            el.style.display = 'none';
+            continue;
+          }
+          el.style.display = 'block';
+          el.style.left = `${(vec.x * 0.5 + 0.5) * w}px`;
+          el.style.top = `${(-vec.y * 0.5 + 0.5) * h}px`;
+        }
+
+        for (const [, lbl] of state.buildingLabels) {
+          if (!state.labelsEnabled) {
+            lbl.el.style.display = 'none';
+            continue;
+          }
+          vec.set(lbl.x, lbl.y, lbl.z);
+          vec.project(camera);
+          if (vec.z > 1) {
+            lbl.el.style.display = 'none';
+            continue;
+          }
+          lbl.el.style.display = 'block';
+          lbl.el.style.left = `${(vec.x * 0.5 + 0.5) * w}px`;
+          lbl.el.style.top = `${(-vec.y * 0.5 + 0.5) * h}px`;
+        }
+      }
+
+      function startConversation(a, b) {
+        a.mind.state = 'TALKING';
+        b.mind.state = 'LISTENING';
+        a.mind.partnerId = b.id;
+        a.mind.relationships[b.id] = (a.mind.relationships[b.id] || 0) + 4;
+        b.mind.relationships[a.id] = (b.mind.relationships[a.id] || 0) + 4;
+        b.mind.partnerId = a.id;
+        a.mind.chatCooldown = 7 + Math.random() * 5;
+        b.mind.chatCooldown = 7 + Math.random() * 5;
+
+        a.heading = Math.atan2(b.x - a.x, b.z - a.z);
+        b.heading = Math.atan2(a.x - b.x, a.z - b.z);
+        a.mesh.rotation.y = a.heading;
+        b.mesh.rotation.y = b.heading;
+
+        const skillA = a.skills[Math.floor(Math.random() * a.skills.length)];
+        const openers = [
+          `Hey ${b.name}! Mapped (${a.x.toFixed(0)}, ${a.z.toFixed(0)}). Sharing ${skillA}.`,
+          `${b.name}, Rimaru's beacon is glowing! Seen the new frontier?`,
+          `My tower hit ${a.building.storeys} storeys! Syncing ${skillA} data.`,
+          `Just walked ${a.distanceTraveled.toFixed(0)}m! What's your latest skill?`
+        ];
+        const msg = openers[Math.floor(Math.random() * openers.length)];
+        showThought(a, msg, 'normal');
+        spawnBeam(a.x, 2.7, a.z, b.x, 2.7, b.z, 0x38bdf8, state.thoughtDuration);
+        playChime(540, 0.06, 'sine');
+        state.totalChats++;
+        addNote('chat', `${a.name} -> ${b.name}: "${msg}"`);
+
+        const replyDelay = Math.max(400, state.thoughtDuration * 650);
+        setTimeout(() => {
+          if (!state.agents.includes(b)) return;
+          const skillB = b.skills[Math.floor(Math.random() * b.skills.length)];
+          const replies = [
+            `Read you, ${a.name}! Combining ${skillB} with ${skillA}.`,
+            `Copy that! My ${b.building.storeys}-storey hub logged your coords.`,
+            `Awesome! Exploring further out as the area expands!`,
+            `Synced! Heading toward (${(b.x + 18).toFixed(0)}, ${(b.z - 14).toFixed(0)}) next.`
+          ];
+          const reply = replies[Math.floor(Math.random() * replies.length)];
+          showThought(b, reply, 'reply');
+          spawnBeam(b.x, 2.7, b.z, a.x, 2.7, a.z, 0xa855f7, state.thoughtDuration);
+          playChime(680, 0.06, 'sine');
+          addNote('chat', `${b.name} -> ${a.name}: "${reply}"`);
+
+          a.credits += 15;
+          b.credits += 15;
+          const teachChance = (a.role && a.role.name === 'Scholar') ? 0.95 : 0.45;
+          if (!b.skills.includes(skillA) && Math.random() < teachChance) {
+            b.skills.push(skillA);
+            b.credits += 20;
+            rebuildBuildingStoreys(b.building, b.skills.length + 1);
+            addNote('skill', `${b.name} learned [${skillA}] from ${a.name} (+20 cr)! Tower grew to ${b.building.storeys}F.`);
+          }
+          if (Math.hypot(a.x, a.z) > 35 && Math.random() < 0.25 && state.megaLandmarks.length < 10) {
+            spawnMegaLandmark(a, b);
+          }
+
+          setTimeout(() => {
+            a.mind.state = 'EXPLORING';
+            b.mind.state = 'EXPLORING';
+            a.mind.partnerId = null;
+            b.mind.partnerId = null;
+            pickNewTarget(a);
+            pickNewTarget(b);
+          }, Math.max(350, state.thoughtDuration * 550));
+        }, replyDelay);
+      }
+
+      // ==========================================
+      // 10. ONLINE WEB LEARNING (WIKIPEDIA API + FALLBACK)
+      // ==========================================
+      async function learnSkillOnline(agent, customTopic = null) {
+        const unlearned = SKILL_POOL.filter(s => !agent.skills.includes(s.name));
+        const candidate = customTopic
+          ? { name: customTopic, topic: customTopic.replace(/\s+/g, '_'), fact: `Researched ${customTopic} across the distributed mesh network.` }
+          : (unlearned.length > 0
+              ? unlearned[Math.floor(Math.random() * unlearned.length)]
+              : SKILL_POOL[Math.floor(Math.random() * SKILL_POOL.length)]);
+
+        let learnedFact = candidate.fact;
+        let sourceLabel = 'MeshNet';
+
+        try {
+          const controller = new AbortController();
+          const tid = setTimeout(() => controller.abort(), 3200);
+          const resp = await fetch(
+            `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(candidate.topic)}`,
+            { signal: controller.signal }
+          );
+          clearTimeout(tid);
+          if (resp.ok) {
+            const data = await resp.json();
+            if (data.extract) {
+              learnedFact = data.extract.split('. ')[0] + '.';
+              sourceLabel = 'Web/Wikipedia';
+              document.getElementById('net-dot').className = 'w-2 h-2 rounded-full bg-emerald-400';
+              document.getElementById('net-status').textContent = 'Live Web';
+            }
+          }
+        } catch (_) {
+          document.getElementById('net-dot').className = 'w-2 h-2 rounded-full bg-cyan-400';
+          document.getElementById('net-status').textContent = 'Mesh Net';
+        }
+
+        if (!agent.skills.includes(candidate.name)) {
+          agent.skills.push(candidate.name);
+        }
+        agent.credits += 25;
+        rebuildBuildingStoreys(agent.building, agent.skills.length + 1);
+        spawnBeam(agent.x, 3.2, agent.z, agent.building.x, agent.building.storeys * 1.65, agent.building.z, 0x34d399, 1.5);
+        playChime(820, 0.1, 'triangle');
+
+        const shortFact = learnedFact.length > 72 ? learnedFact.slice(0, 69) + '...' : learnedFact;
+        showThought(agent, `Learned ${candidate.name} (${sourceLabel}): ${shortFact}`, 'learning');
+        addNote('skill', `${agent.name} learned [${candidate.name}] via ${sourceLabel} -> "${shortFact}" (Tower: ${agent.building.storeys} storeys)`);
+        renderAgentsList();
+      }
+
+      // ==========================================
+      // 11. MINIMAP RADAR RENDERER
+      // ==========================================
+      function drawMinimap() {
+        const size = minimapCanvas.width;
+        const half = size / 2;
+        const scale = (half - 6) / Math.max(85, state.worldRadius);
+
+        minimapCtx.clearRect(0, 0, size, size);
+        minimapCtx.fillStyle = '#09101f';
+        minimapCtx.fillRect(0, 0, size, size);
+
+        // Frontier circle
+        minimapCtx.strokeStyle = 'rgba(52, 211, 153, 0.55)';
+        minimapCtx.lineWidth = 1.5;
+        minimapCtx.beginPath();
+        minimapCtx.arc(half, half, state.worldRadius * scale, 0, Math.PI * 2);
+        minimapCtx.stroke();
+
+        // River curve
+        minimapCtx.strokeStyle = '#0284c7';
+        minimapCtx.lineWidth = 2.5;
+        minimapCtx.beginPath();
+        for (let z = -state.worldRadius; z <= state.worldRadius; z += 8) {
+          const x = riverXAtZ(z);
+          if (Math.hypot(x, z) > state.worldRadius) continue;
+          const mx = half + x * scale;
+          const mz = half + z * scale;
+          if (z === -state.worldRadius) minimapCtx.moveTo(mx, mz);
+          else minimapCtx.lineTo(mx, mz);
+        }
+        minimapCtx.stroke();
+
+        // Rimaru center
+        minimapCtx.fillStyle = '#fbbf24';
+        minimapCtx.beginPath();
+        minimapCtx.arc(half, half, 3.5, 0, Math.PI * 2);
+        minimapCtx.fill();
+
+        // Buildings
+        for (const b of state.buildings) {
+          minimapCtx.fillStyle = '#' + b.color.toString(16).padStart(6, '0');
+          minimapCtx.fillRect(half + b.x * scale - 1.5, half + b.z * scale - 1.5, 3, 3);
+        }
+
+        // Agents
+        for (const ag of state.agents) {
+          minimapCtx.fillStyle = ag.id === state.followedAgentId ? '#ffffff' : '#38bdf8';
+          minimapCtx.beginPath();
+          minimapCtx.arc(half + ag.x * scale, half + ag.z * scale, ag.id === state.followedAgentId ? 2.8 : 1.8, 0, Math.PI * 2);
+          minimapCtx.fill();
+        }
+      }
+
+      // ==========================================
+      // 12. SIMULATION LOOP
+      // ==========================================
+      function pickNewTarget(agent) {
+        // 35% chance to actively seek another agent to talk to!
+        if (state.agents.length > 1 && Math.random() < 0.35 && agent.mind.chatCooldown <= 2) {
+          const others = state.agents.filter(o => o.id !== agent.id);
+          const pick = others[Math.floor(Math.random() * others.length)];
+          agent.targetX = pick.x;
+          agent.targetZ = pick.z;
+          return;
+        }
+        const maxR = Math.max(22, state.worldRadius - 5);
+        const angle = Math.random() * Math.PI * 2;
+        const minTargetR = (agent.role && agent.role.name === 'Scout') ? maxR * 0.6 : 10;
+        const r = minTargetR + Math.sqrt(Math.random()) * Math.max(4, maxR - minTargetR);
+        agent.targetX = Math.cos(angle) * r;
+        agent.targetZ = Math.sin(angle) * r;
+      }
+
+      function normalizeAngle(a) {
+        while (a > Math.PI) a -= Math.PI * 2;
+        while (a < -Math.PI) a += Math.PI * 2;
+        return a;
+      }
+
+      function steerAndMoveForward(ag, desiredHeading, moveSpeed, dt, allowWalk = true) {
+        // 1. Environment awareness: sense obstacles ahead of the bot
+        const lookAhead = 5.8;
+        let avoidOffset = 0;
+        const fx = Math.sin(ag.heading);
+        const fz = Math.cos(ag.heading);
+
+        for (const obs of state.obstacles) {
+          const ox = obs.x - ag.x;
+          const oz = obs.z - ag.z;
+          const dist = Math.hypot(ox, oz);
+          const safeDist = obs.r + lookAhead;
+          if (dist < safeDist && dist > 0.01) {
+            const forwardDot = (ox * fx + oz * fz) / dist;
+            if (forwardDot > 0.35) {
+              // Cross product to decide left vs right turn around obstacle
+              const cross = fx * oz - fz * ox;
+              const urgency = 1 - Math.min(1, (dist - obs.r) / lookAhead);
+              avoidOffset += (cross >= 0 ? -1 : 1) * (1.35 + urgency * 1.6);
+            }
+          }
+        }
+
+        // 2. Smooth turning (never snap or walk backward)
+        const finalTargetHeading = normalizeAngle(desiredHeading + avoidOffset);
+        const angleDiff = normalizeAngle(finalTargetHeading - ag.heading);
+        const maxTurn = 3.8 * dt;
+        if (Math.abs(angleDiff) <= maxTurn) {
+          ag.heading = finalTargetHeading;
+        } else {
+          ag.heading = normalizeAngle(ag.heading + Math.sign(angleDiff) * maxTurn);
+        }
+
+        // 3. Move strictly forward in the direction the bot is facing
+        if (allowWalk) {
+          const turnSlowdown = Math.max(0.35, 1 - Math.abs(angleDiff) / Math.PI);
+          const step = moveSpeed * turnSlowdown * dt;
+          ag.x += Math.sin(ag.heading) * step;
+          ag.z += Math.cos(ag.heading) * step;
+          ag.distanceTraveled += step;
+          ag.stepAccum += step;
+          state.totalDistance += step;
+          ag.energy = Math.max(0, ag.energy - step * 0.35);
+          ag.credits += step * 0.18;
+
+          ag.walkPhase += step * 2.2;
+          const swing = Math.sin(ag.walkPhase) * 0.65;
+          const limbs = ag.mesh.userData.limbs;
+          limbs.leftArmPivot.rotation.x = swing;
+          limbs.rightArmPivot.rotation.x = -swing;
+          limbs.leftLegPivot.rotation.x = -swing;
+          limbs.rightLegPivot.rotation.x = swing;
+        }
+
+        // 4. Hard collision resolution so bots NEVER pass through trees, buildings, or Rimaru
+        for (const obs of state.obstacles) {
+          const dxToObs = ag.x - obs.x;
+          if (Math.abs(dxToObs) > 24) continue;
+          const dzToObs = ag.z - obs.z;
+          if (Math.abs(dzToObs) > 24) continue;
+          const dx = dxToObs;
+          const dz = ag.z - obs.z;
+          const dist = Math.hypot(dx, dz);
+          const minDist = obs.r + 0.72;
+          if (dist < minDist) {
+            const nx = dist > 0.001 ? dx / dist : 1;
+            const nz = dist > 0.001 ? dz / dist : 0;
+            ag.x = obs.x + nx * minDist;
+            ag.z = obs.z + nz * minDist;
+            // Nudge heading tangentially so it glides around cleanly
+            ag.heading = normalizeAngle(ag.heading + 0.45 * dt * 10);
+          }
+        }
+
+        // 5. Bot-to-bot separation so bots don't walk through each other
+        for (const other of state.agents) {
+          if (other.id === ag.id) continue;
+          if (Math.abs(other.x - ag.x) > 2.5 || Math.abs(other.z - ag.z) > 2.5) continue;
+          const bx = ag.x - other.x;
+          const bz = ag.z - other.z;
+          const bDist = Math.hypot(bx, bz);
+          if (bDist < 1.5 && bDist > 0.001) {
+            const push = (1.5 - bDist) * 0.5;
+            ag.x += (bx / bDist) * push;
+            ag.z += (bz / bDist) * push;
+          }
+        }
+
+        // 6. Hard River-Bank Collision: bots CANNOT walk in rivers; must use bridges!
+        const onBridge = state.bridges.some(b => Math.hypot(b.x - ag.x, b.z - ag.z) < 5.6);
+        if (!onBridge) {
+          const rx = riverXAtZ(ag.z);
+          const dxRiv = ag.x - rx;
+          if (Math.abs(dxRiv) < 4.2) {
+            ag.x = rx + (dxRiv >= 0 ? 4.25 : -4.25);
+            ag.heading = normalizeAngle(ag.heading + 0.55 * dt * 10);
+          }
+          const rz2 = river2ZAtX(ag.x);
+          const dzRiv2 = ag.z - rz2;
+          if (Math.abs(dzRiv2) < 3.5) {
+            ag.z = rz2 + (dzRiv2 >= 0 ? 3.55 : -3.55);
+            ag.heading = normalizeAngle(ag.heading + 0.55 * dt * 10);
+          }
+        }
+        const targetY = onBridge ? 0.58 : 0;
+        ag.y = (ag.y || 0) + (targetY - (ag.y || 0)) * Math.min(1, dt * 12);
+        if (ag.mesh.userData.limbs && ag.mesh.userData.limbs.hoverRing) {
+          ag.mesh.userData.limbs.hoverRing.material.opacity = 0.0;
+        }
+
+        // Keep inside expanding world boundary
+        const rFromCenter = Math.hypot(ag.x, ag.z);
+        const maxBound = state.worldRadius - 2.5;
+        if (rFromCenter > maxBound) {
+          ag.x = (ag.x / rFromCenter) * maxBound;
+          ag.z = (ag.z / rFromCenter) * maxBound;
+          ag.heading = normalizeAngle(Math.atan2(-ag.x, -ag.z));
+        }
+
+        ag.mesh.position.set(ag.x, ag.y || 0, ag.z);
+        ag.mesh.rotation.y = ag.heading;
+      }
+
+      let lastTime = performance.now();
+      let hudAccum = 0;
+
+      function animate(now) {
+        requestAnimationFrame(animate);
+        const rawDt = Math.min(0.05, (now - lastTime) / 1000);
+        const dt = rawDt * state.simSpeed;
+        lastTime = now;
+
+        const beacon = rimaruGroup.getObjectByName('rimaruBeacon');
+        if (beacon) {
+          beacon.position.y = 53.6 + Math.sin(now * 0.003) * 0.7;
+          beacon.scale.setScalar(1 + Math.sin(now * 0.005) * 0.16);
+        }
+        state.rimaruRings.forEach((ring, idx) => {
+          ring.rotation.z += dt * (idx === 0 ? 0.9 : -0.7);
+        });
+        for (const rv of state.rovers) {
+          if (state.running) {
+            rv.t += rv.dir * rv.speed * dt;
+            if (rv.t >= 1) { rv.t = 1; rv.dir = -1; }
+            if (rv.t <= 0) { rv.t = 0; rv.dir = 1; }
+          }
+          const rx = rv.x1 + (rv.x2 - rv.x1) * rv.t;
+          const rz = rv.z1 + (rv.z2 - rv.z1) * rv.t;
+          rv.mesh.position.set(rx, 0.36, rz);
+          rv.mesh.rotation.y = Math.atan2(rv.x2 - rv.x1, rv.z2 - rv.z1);
+        }
+        for (const d of state.drones) {
+          d.angle += d.speed * dt;
+          d.mesh.position.set(
+            Math.cos(d.angle) * d.radius,
+            d.height + Math.sin(now * 0.003 + d.angle) * 2.2,
+            Math.sin(d.angle) * d.radius
+          );
+          d.mesh.rotation.y = -d.angle;
+        }
+        for (let i = state.particles.length - 1; i >= 0; i--) {
+          const p = state.particles[i];
+          p.life -= dt * 1.1;
+          p.mesh.position.x += p.vx * dt;
+          p.mesh.position.y += p.vy * dt;
+          p.mesh.position.z += p.vz * dt;
+          p.mesh.material.opacity = Math.max(0, p.life);
+          if (p.life <= 0) {
+            scene.remove(p.mesh);
+            p.mesh.material.dispose();
+            state.particles.splice(i, 1);
+          }
+        }
+        for (const m of state.megaLandmarks) {
+          const cry = m.group.getObjectByName('landmarkCrystal');
+          if (cry) {
+            cry.rotation.y += dt * 1.1;
+            cry.position.y = 4.5 + Math.sin(now * 0.0025 + m.x) * 0.45;
+          }
+        }
+        if (state.weather !== 'clear') {
+          const posArr = weatherGeo.attributes.position.array;
+          const fallSpeed = state.weather === 'rain' ? 42 : 9;
+          const drift = state.weather === 'rain' ? 3 : 4.5;
+          for (let i = 0; i < weatherCount; i++) {
+            posArr[i * 3 + 1] -= fallSpeed * dt;
+            posArr[i * 3] += Math.sin(now * 0.001 + i) * drift * dt;
+            if (posArr[i * 3 + 1] < 0) {
+              posArr[i * 3 + 1] = 85 + Math.random() * 10;
+              posArr[i * 3] = (Math.random() - 0.5) * Math.max(180, state.worldRadius * 2);
+              posArr[i * 3 + 2] = (Math.random() - 0.5) * Math.max(180, state.worldRadius * 2);
+            }
+          }
+          weatherGeo.attributes.position.needsUpdate = true;
+        }
+        if (state.skyCycle && state.running) {
+          state.skyTime = (state.skyTime + dt * 2.5) % 100;
+          document.getElementById('slider-sky-time').value = Math.round(state.skyTime);
+          updateSkyColors(state.skyTime);
+        }
+        riverMat.emissiveIntensity = 0.28 + Math.sin(now * 0.002) * 0.1;
+
+        for (const b of state.buildings) {
+          const dish = b.group.getObjectByName('commsDish');
+          if (dish) dish.rotation.z += dt * 1.8;
+        }
+        for (const c of state.clouds) {
+          c.mesh.position.x += c.speed * dt;
+          if (c.mesh.position.x > 180) c.mesh.position.x = -180;
+        }
+
+        // Update 3D beams
+        for (let i = state.beams.length - 1; i >= 0; i--) {
+          const b = state.beams[i];
+          b.life -= dt;
+          b.mat.opacity = Math.max(0, b.life / b.maxLife);
+          if (b.life <= 0) {
+            scene.remove(b.line);
+            b.line.geometry.dispose();
+            state.beams.splice(i, 1);
+          }
+        }
+
+        if (state.running) {
+          if (state.worldRadius < state.maxRadius && state.expansionRate > 0) {
+            state.worldRadius = Math.min(state.maxRadius, state.worldRadius + state.expansionRate * dt);
+            groundMesh.scale.set(state.worldRadius, 1, state.worldRadius);
+            frontierRing.scale.set(state.worldRadius, 1, state.worldRadius);
+            updateMountains();
+
+            if (state.worldRadius - state.lastFeatureRadius >= 12) {
+              const prevR = state.lastFeatureRadius;
+              state.lastFeatureRadius = state.worldRadius;
+              extendRiverTo(state.worldRadius);
+              const { addedTrees, addedLandmarks } = populateFeaturesInRing(prevR, state.worldRadius - 2, 20);
+              const area = Math.round(Math.PI * state.worldRadius * state.worldRadius);
+              addNote('world', `Area expanded to ${area.toLocaleString()} m² (R=${state.worldRadius.toFixed(0)}m): formed ${addedTrees} trees, ${addedLandmarks} landmarks & river growth.`);
+              if (state.agents.length < 40) {
+                const frontierBot = spawnAgent('Frontier Expansion', true);
+                showThought(frontierBot, `Claimed new free space at R=${state.worldRadius.toFixed(0)}m!`, 'learning');
+              }
+            }
+          }
+
+          for (const ag of state.agents) {
+            ag.mind.chatCooldown -= dt;
+            ag.mind.learnCooldown -= dt;
+            ag.mind.buildCooldown -= dt;
+            ag.mind.decisionCooldown -= dt;
+
+            ag.mind.rest = ag.energy;
+            ag.mind.curiosity = Math.max(0, Math.min(100, ag.mind.curiosity - dt * 0.12));
+            ag.mind.social = Math.max(0, Math.min(100, ag.mind.social - dt * 0.08));
+
+            if (ag.mind.rest < 25) ag.mind.emotion = 'tired';
+            else if (ag.mind.social < 25) ag.mind.emotion = 'lonely';
+            else if (ag.mind.curiosity > 78) ag.mind.emotion = 'excited';
+            else ag.mind.emotion = ag.mind.emotion === 'focused' ? 'focused' : 'curious';
+
+            if (llmProviderState.decisionsEnabled && ag.mind.decisionCooldown <= 0 && !ag.mind.llmDeciding && Date.now() >= llmProviderState.circuitOpenUntil) {
+              ag.mind.decisionCooldown = 8 + Math.random() * 7;
+              ag.mind.llmDeciding = true;
+
+              const nearby = state.agents.filter(other => other.id !== ag.id && Math.hypot(other.x - ag.x, other.z - ag.z) < 12).length;
+              fetch('/api/agent/decide', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  agentName: ag.name,
+                  provider: llmProviderState.provider,
+                  role: ag.role.name,
+                  personality: ag.personality,
+                  state: {
+                    energy: Math.round(ag.energy),
+                    curiosity: Math.round(ag.mind.curiosity),
+                    social: Math.round(ag.mind.social),
+                    confidence: Math.round(ag.mind.confidence),
+                    emotion: ag.mind.emotion,
+                    nearbyAgents: nearby,
+                    skillCount: ag.skills.length,
+                    storeys: ag.building.storeys,
+                    currentGoal: ag.mind.goal
+                  }
+                })
+              })
+                .then(response => {
+                  if (!response.ok) {
+                    if (response.status === 502 || response.status === 503) {
+                      llmProviderState.circuitOpenUntil = Date.now() + 60000;
+                    }
+                    throw new Error(`Provider unavailable (${response.status})`);
+                  }
+                  return response.json();
+                })
+                .then(data => {
+                  if (data.goal) {
+                    ag.mind.goal = data.goal;
+                    ag.mind.lastThought = data.reason || `I chose ${data.goal.toLowerCase()}.`;
+                    updateLlmDiagnostics({ provider: data.provider || llmProviderState.provider, model: data.model, decision: `${ag.name}: ${data.goal}` });
+                    ag.mind.memories.push({ event: `Chose ${data.goal}: ${ag.mind.lastThought}`, importance: 2 });
+                    ag.mind.memories = ag.mind.memories.slice(-20);
+                    showThought(ag, ag.mind.lastThought, 'learning');
+
+                    if (data.goal === 'EXPLORE' || data.goal === 'GUARD') pickNewTarget(ag);
+                    if (data.goal === 'SOCIALIZE') {
+                      const others = state.agents.filter(other => other.id !== ag.id);
+                      if (others.length) {
+                        const peer = others[Math.floor(Math.random() * others.length)];
+                        ag.targetX = peer.x;
+                        ag.targetZ = peer.z;
+                      }
+                    }
+                    if (data.goal === 'RECHARGE') ag.mind.state = 'RECHARGING';
+                    if (data.goal === 'LEARN') learnSkillOnline(ag);
+                  }
+                })
+                .catch(() => {
+                  ag.mind.decisionCooldown = 30 + Math.random() * 30;
+                  ag.mind.goal = ag.role.name === 'Scholar' ? 'LEARN' : ag.role.name === 'Builder' ? 'BUILD' : 'EXPLORE';
+                  ag.mind.lastThought = `Local will chose ${ag.mind.goal.toLowerCase()}.`;
+                  ag.mind.memories.push({ event: ag.mind.lastThought, importance: 1 });
+                  ag.mind.memories = ag.mind.memories.slice(-20);
+                })
+                .finally(() => { ag.mind.llmDeciding = false; });
+            }
+
+            if (ag.mind.learnCooldown <= 0 && ag.mind.state === 'EXPLORING') {
+              ag.mind.learnCooldown = (16 + Math.random() * 14) / (ag.role ? ag.role.learnMult : 1);
+              learnSkillOnline(ag);
+            }
+
+            // Credit-funded tower upgrade when agent earns >= 100 credits
+            if (ag.credits >= 100 && ag.building.storeys < 22) {
+              ag.credits -= 100;
+              rebuildBuildingStoreys(ag.building, ag.building.storeys + 1);
+              showThought(ag, `Invested 100 cr -> Tower upgraded to ${ag.building.storeys}F!`, 'learning');
+              addNote('world', `${ag.name} spent 100 cr to upgrade tower to ${ag.building.storeys} storeys.`);
+            }
+
+            if (ag.mind.buildCooldown <= 0 && state.agents.length < 40 && ag.distanceTraveled > 45) {
+              ag.mind.buildCooldown = (35 + Math.random() * 25) / (ag.role ? ag.role.buildMult : 1);
+              spawnAgent(`${ag.name} (${ag.role ? ag.role.name : 'Bot'})`, true);
+            }
+
+            if (ag.mind.state === 'RECHARGING') {
+              const homeDist = Math.hypot(ag.building.x - ag.x, ag.building.z - ag.z);
+              const rimaruDist = Math.hypot(ag.x, ag.z);
+              const useRimaru = rimaruDist < homeDist;
+              const tx = useRimaru ? 0 : ag.building.x;
+              const tz = useRimaru ? 0 : ag.building.z;
+              const dx = tx - ag.x;
+              const dz = tz - ag.z;
+              const dist = Math.hypot(dx, dz);
+
+              if (dist < (useRimaru ? 11 : 5.5)) {
+                ag.energy = Math.min(100, ag.energy + dt * 28);
+                if (Math.random() < 0.08) {
+                  spawnBeam(tx, useRimaru ? 18 : ag.building.storeys * 1.65, tz, ag.x, 2.8, ag.z, 0x34d399, 0.35);
+                }
+                if (ag.energy >= 98) {
+                  ag.energy = 100;
+                  ag.mind.state = 'EXPLORING';
+                  pickNewTarget(ag);
+                  showThought(ag, `Recharged 100% at ${useRimaru ? 'Rimaru' : 'HQ'}!`, 'learning');
+                  addNote('move', `${ag.name} recharged to 100% energy at ${useRimaru ? 'Rimaru Plaza' : 'home tower'}.`);
+                }
+              } else {
+                steerAndMoveForward(ag, Math.atan2(dx, dz), ag.speed * state.agentSpeedMult * 1.15, dt, true);
+              }
+            } else if (ag.mind.state === 'EXPLORING') {
+              // Forward-only Manual WASD / Arrow steering (A/D turns, W moves forward, S turns around smoothly)
+              const keyFwd = state.keysPressed['KeyW'] || state.keysPressed['ArrowUp'];
+              const keyBack = state.keysPressed['KeyS'] || state.keysPressed['ArrowDown'];
+              const keyLeft = state.keysPressed['KeyA'] || state.keysPressed['ArrowLeft'];
+              const keyRight = state.keysPressed['KeyD'] || state.keysPressed['ArrowRight'];
+              const isManual = state.followedAgentId === ag.id && (keyFwd || keyBack || keyLeft || keyRight);
+              if (isManual) {
+                let desired = ag.heading;
+                if (keyLeft) desired = ag.heading + 0.9;
+                if (keyRight) desired = ag.heading - 0.9;
+                if (keyBack) desired = normalizeAngle(ag.heading + Math.PI * 0.85);
+                steerAndMoveForward(ag, desired, ag.speed * state.agentSpeedMult, dt, keyFwd || keyBack);
+                ag.targetX = ag.x + Math.sin(ag.heading) * 12;
+                ag.targetZ = ag.z + Math.cos(ag.heading) * 12;
+                continue;
+              }
+              // Check if target is across a river -> look for nearest bridge and cross it!
+              const mySide1 = ag.x - riverXAtZ(ag.z);
+              const tgtSide1 = ag.targetX - riverXAtZ(ag.targetZ);
+              const mySide2 = ag.z - river2ZAtX(ag.x);
+              const tgtSide2 = ag.targetZ - river2ZAtX(ag.targetX);
+              const needsCross = (mySide1 * tgtSide1 < 0) || (mySide2 * tgtSide2 < 0);
+
+              let goalX = ag.targetX;
+              let goalZ = ag.targetZ;
+              if (needsCross && state.bridges.length > 0) {
+                let bestBridge = null;
+                let bestScore = Infinity;
+                for (const b of state.bridges) {
+                  const score = Math.hypot(b.x - ag.x, b.z - ag.z) + Math.hypot(ag.targetX - b.x, ag.targetZ - b.z) * 0.4;
+                  if (score < bestScore) {
+                    bestScore = score;
+                    bestBridge = b;
+                  }
+                }
+                if (bestBridge && Math.hypot(bestBridge.x - ag.x, bestBridge.z - ag.z) > 4.5) {
+                  goalX = bestBridge.x;
+                  goalZ = bestBridge.z;
+                }
+              }
+
+              const dx = goalX - ag.x;
+              const dz = goalZ - ag.z;
+              const dist = Math.hypot(ag.targetX - ag.x, ag.targetZ - ag.z);
+
+              if (dist < 2.4) {
+                pickNewTarget(ag);
+              } else {
+                steerAndMoveForward(ag, Math.atan2(dx, dz), ag.speed * state.agentSpeedMult, dt, true);
+                if (ag.energy < 20) {
+                  ag.mind.state = 'RECHARGING';
+                  showThought(ag, 'Low energy! Heading to recharge...', 'normal');
+                }
+                if (ag.stepAccum >= 32) {
+                  ag.stepAccum = 0;
+                  addNote('move', `${ag.name} explored to (${ag.x.toFixed(0)}, ${ag.z.toFixed(0)}) | Total: ${ag.distanceTraveled.toFixed(1)}m`);
+                }
+              }
+
+              if (ag.mind.chatCooldown <= 0) {
+                for (const other of state.agents) {
+                  if (other.id === ag.id || other.mind.state !== 'EXPLORING') continue;
+                  if (Math.hypot(other.x - ag.x, other.z - ag.z) < 7.8) {
+                    startConversation(ag, other);
+                    break;
+                  }
+                }
+              }
+            } else {
+              const limbs = ag.mesh.userData.limbs;
+              limbs.leftArmPivot.rotation.x *= 0.85;
+              limbs.rightArmPivot.rotation.x *= 0.85;
+              limbs.leftLegPivot.rotation.x *= 0.85;
+              limbs.rightLegPivot.rotation.x *= 0.85;
+            }
+          }
+        }
+
+        hudAccum += dt;
+        if (hudAccum >= 0.25) {
+          hudAccum = 0;
+          const area = Math.round(Math.PI * state.worldRadius * state.worldRadius);
+          document.getElementById('stat-area').textContent = area.toLocaleString() + ' m²';
+          document.getElementById('stat-agents').textContent = state.agents.length;
+          document.getElementById('stat-buildings').textContent = state.buildings.length + 1;
+          document.getElementById('stat-distance').textContent = Math.round(state.totalDistance).toLocaleString() + ' m';
+          document.getElementById('stat-radius').textContent = state.worldRadius.toFixed(0) + ' m';
+          drawMinimap();
+        }
+
+        updateCameraTransform();
+        renderer.render(scene, camera);
+        updateProjectedOverlays();
+      }
+
+      // ==========================================
+      // 13. AGENT MINDS LIST UI
+      // ==========================================
+      function renderAgentsList() {
+        let topAg = state.agents[0];
+        let skillSum = 0;
+        for (const a of state.agents) {
+          skillSum += a.skills.length;
+          if (!topAg || a.building.storeys > topAg.building.storeys) topAg = a;
+        }
+        const topEl = document.getElementById('lbl-top-agent');
+        if (topEl) {
+          topEl.textContent = topAg ? `${topAg.name} (${topAg.building.storeys}F)` : '-';
+          document.getElementById('lbl-total-chats').textContent = state.totalChats;
+          document.getElementById('lbl-total-skills').textContent = skillSum;
+        }
+        agentsListEl.innerHTML = '';
+        for (const ag of state.agents) {
+          const card = document.createElement('div');
+          card.className = 'p-2.5 rounded-xl bg-slate-900/75 border border-slate-700/70 space-y-1.5';
+          const hex = '#' + ag.color.toString(16).padStart(6, '0');
+          card.innerHTML = `
+            <div class="flex items-center justify-between">
+              <div class="flex items-center gap-2">
+                <span class="w-2.5 h-2.5 rounded-full" style="background:${hex}"></span>
+                <span class="font-semibold text-xs text-white">${escapeHtml(ag.name)}</span>
+                <span class="px-1.5 py-0.5 rounded border text-[9px] font-semibold ${ag.role.badgeClass}">${ag.role.name}</span>
+                <span class="px-1.5 py-0.5 rounded text-[9px] font-medium ${ag.mind.state === 'RECHARGING' ? 'bg-amber-500/20 text-amber-300' : ag.mind.state === 'EXPLORING' ? 'bg-cyan-500/15 text-cyan-300' : 'bg-purple-500/20 text-purple-300'}">${ag.mind.state}</span>
+              </div>
+              <div class="flex gap-1">
+                <button class="learn-agent-btn px-1.5 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-300 text-[10px] cursor-pointer" data-id="${ag.id}">Learn</button>
+                <button class="build-agent-btn px-1.5 py-0.5 rounded bg-purple-500/20 hover:bg-purple-500/35 text-purple-300 text-[10px] cursor-pointer" data-id="${ag.id}">+Bot</button>
+                <button class="follow-btn px-2 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/35 text-cyan-300 text-[10px] cursor-pointer" data-id="${ag.id}">Follow</button>
+              </div>
+            </div>
+            <div class="flex items-center justify-between text-[11px] text-slate-300">
+              <span>Tower: <strong class="text-amber-300">${ag.building.storeys}F</strong></span>
+              <span>Credits: <strong class="text-emerald-300">${Math.floor(ag.credits)} cr</strong></span>
+              <span>Dist: <strong class="text-purple-300">${ag.distanceTraveled.toFixed(0)}m</strong></span>
+            </div>
+            <div class="grid grid-cols-2 gap-1 text-[10px] text-slate-300">
+              <span>Goal: <strong class="text-cyan-300">${escapeHtml(ag.mind.goal || ag.mind.state)}</strong></span>
+              <span>Emotion: <strong class="text-pink-300">${escapeHtml(ag.mind.emotion || 'curious')}</strong></span>
+              <span>Will: <strong class="text-amber-300">${Math.round((ag.mind.will || 0.75) * 100)}%</strong></span>
+              <span>Social: <strong class="text-cyan-300">${Math.round(ag.mind.social || 50)}%</strong></span>
+            </div>
+            <p class="text-[9px] text-slate-500 truncate">Memory: ${escapeHtml((ag.mind.memories && ag.mind.memories[ag.mind.memories.length - 1]?.event) || 'No memories yet')}</p>
+            <div class="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden" title="Agent Energy">
+              <div class="h-full transition-all duration-300 ${ag.energy < 25 ? 'bg-rose-400' : 'bg-cyan-400'}" style="width:${Math.round(ag.energy)}%"></div>
+            </div>
+            <div class="flex flex-wrap gap-1">
+              ${ag.skills.map(s => `<span class="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[10px]">${escapeHtml(s)}</span>`).join('')}
+            </div>
+            <p class="text-[10px] text-slate-400 italic truncate">"${escapeHtml(ag.mind.lastThought)}"</p>
+          `;
+          agentsListEl.appendChild(card);
+        }
+        agentsListEl.querySelectorAll('.follow-btn').forEach(btn => {
+          btn.addEventListener('click', () => followAgent(btn.dataset.id));
+        });
+        agentsListEl.querySelectorAll('.learn-agent-btn').forEach(btn => {
+          btn.addEventListener('click', () => {
+            const ag = state.agents.find(a => a.id === btn.dataset.id);
+            if (ag) learnSkillOnline(ag);
+          });
+        });
+        agentsListEl.querySelectorAll('.build-agent-btn').forEach(btn => {
+          btn.addEventListener('click', () => {
+            const ag = state.agents.find(a => a.id === btn.dataset.id);
+            if (ag) spawnAgent(ag.name);
+          });
+        });
+      }
+
+      function updateLlmDiagnostics({ provider, model, latency, decision } = {}) {
+        if (provider !== undefined) document.getElementById('llm-diagnostic-provider').textContent = provider;
+        if (model !== undefined) document.getElementById('llm-diagnostic-model').textContent = model || '-';
+        if (latency !== undefined) document.getElementById('llm-diagnostic-latency').textContent = latency ? `${latency} ms` : '-';
+        if (decision !== undefined) document.getElementById('llm-diagnostic-decision').textContent = decision;
+      }
+
+      async function testLlmProvider() {
+        const checkbox = document.getElementById('chk-llm-decisions');
+        const button = document.getElementById('btn-test-provider');
+        const status = document.getElementById('llm-provider-status');
+        if (button) {
+          button.disabled = true;
+          button.textContent = 'Testing...';
+        }
+
+        try {
+          const startedAt = performance.now();
+          const response = await fetch('/api/chat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              provider: llmProviderState.provider,
+              agentName: 'Rimaru',
+              message: 'Reply with one short word: Ready.'
+            })
+          });
+          const data = await response.json();
+          if (!response.ok) throw new Error(data.detail || data.error || 'Provider test failed');
+
+          llmProviderState.circuitOpenUntil = 0;
+          neuralLink.connected = true;
+          neuralLink.testing = false;
+          updateLlmDiagnostics({
+            provider: llmProviderState.provider,
+            model: data.model || llmProviderState.model,
+            latency: Math.round(performance.now() - startedAt),
+            decision: 'Connection test passed'
+          });
+          if (checkbox) checkbox.disabled = false;
+          if (status) status.textContent = `${llmProviderState.provider} connected: ${data.model || llmProviderState.model || 'ready'}`;
+          showToast(`${llmProviderState.provider} provider test passed`);
+        } catch (error) {
+          neuralLink.connected = false;
+          neuralLink.testing = false;
+          setNeuralLinkEnabled(false);
+          llmProviderState.circuitOpenUntil = Date.now() + 60000;
+          if (checkbox) {
+            checkbox.checked = false;
+            checkbox.disabled = true;
+          }
+          if (status) status.textContent = `${llmProviderState.provider} test failed — local fallback active`;
+          showToast(error.message);
+        } finally {
+          if (button) {
+            button.disabled = false;
+            button.textContent = 'Test';
+          }
+        }
+      }
+
+      function drawRelationshipGraph() {
+        const canvas = document.getElementById('relationship-graph');
+        if (!canvas) return;
+        const ctx = canvas.getContext('2d');
+        const rect = canvas.getBoundingClientRect();
+        if (rect.width > 0) {
+          canvas.width = Math.max(320, Math.round(rect.width * window.devicePixelRatio));
+          canvas.height = 180 * window.devicePixelRatio;
+        }
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+        const cx = canvas.width / 2;
+        const cy = canvas.height / 2;
+        const radius = Math.min(canvas.width, canvas.height) * 0.34;
+        const positions = new Map();
+
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.28)';
+        ctx.lineWidth = 1;
+        state.agents.forEach((agent, index) => {
+          const angle = (index / Math.max(1, state.agents.length)) * Math.PI * 2 - Math.PI / 2;
+          positions.set(agent.id, {
+            x: cx + Math.cos(angle) * radius,
+            y: cy + Math.sin(angle) * radius
+          });
+        });
+
+        for (const agent of state.agents) {
+          const a = positions.get(agent.id);
+          if (!a) continue;
+          for (const [otherId, bond] of Object.entries(agent.mind.relationships || {})) {
+            const b = positions.get(otherId);
+            if (!b) continue;
+            ctx.strokeStyle = bond >= 0
+              ? `rgba(52, 211, 153, ${Math.min(0.8, 0.15 + Math.abs(bond) / 100)})`
+              : `rgba(251, 113, 133, ${Math.min(0.8, 0.15 + Math.abs(bond) / 100)})`;
+            ctx.beginPath();
+            ctx.moveTo(a.x, a.y);
+            ctx.lineTo(b.x, b.y);
+            ctx.stroke();
+          }
+        }
+
+        for (const agent of state.agents) {
+          const pos = positions.get(agent.id);
+          if (!pos) continue;
+          const hex = '#' + agent.color.toString(16).padStart(6, '0');
+          ctx.fillStyle = hex;
+          ctx.beginPath();
+          ctx.arc(pos.x, pos.y, 7 * window.devicePixelRatio, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#e2e8f0';
+          ctx.font = `${9 * window.devicePixelRatio}px sans-serif`;
+          ctx.textAlign = 'center';
+          ctx.fillText(agent.name, pos.x, pos.y + 16 * window.devicePixelRatio);
+        }
+      }
+
+      // ==========================================
+      // 14. UI EVENT LISTENERS
+      // ==========================================
+      const llmProviderSelect = document.getElementById('select-llm-provider');
+      const llmModelSelect = document.getElementById('select-llm-model');
+      const refreshModelsBtn = document.getElementById('btn-refresh-models');
+      const llmDecisionsCheckbox = document.getElementById('chk-llm-decisions');
+
+      const testProviderBtn = document.getElementById('btn-test-provider');
+      if (testProviderBtn) {
+        testProviderBtn.addEventListener('click', testLlmProvider);
+      }
+
+      if (llmDecisionsCheckbox) {
+        llmDecisionsCheckbox.addEventListener('change', (e) => {
+          setNeuralLinkEnabled(e.target.checked);
+
+        });
+      }
+
+      if (llmProviderSelect) {
+        llmProviderSelect.addEventListener('change', (e) => {
+          const provider = e.target.value;
+          llmProviderState.decisionsEnabled = false;
+          if (llmDecisionsCheckbox) {
+            llmDecisionsCheckbox.checked = false;
+            llmDecisionsCheckbox.disabled = true;
+          }
+          selectLlmProvider(provider, '');
+          loadLlmModels(provider);
+        });
+      }
+
+      if (llmModelSelect) {
+        llmModelSelect.addEventListener('change', (e) => {
+          llmProviderState.model = e.target.value;
+          selectLlmProvider(llmProviderState.provider, e.target.value);
+        });
+      }
+
+      if (refreshModelsBtn) {
+        refreshModelsBtn.addEventListener('click', () => {
+          loadLlmModels(llmProviderState.provider);
+        });
+      }
+
+      document.getElementById('btn-toggle-sim').addEventListener('click', (e) => {
+        state.running = !state.running;
+        e.target.textContent = state.running ? 'Pause' : 'Resume';
+        showToast(state.running ? 'Simulation resumed' : 'Simulation paused');
+      });
+
+      document.getElementById('btn-sim-speed').addEventListener('click', (e) => {
+        const speeds = [1, 2, 4];
+        const nextIdx = (speeds.indexOf(state.simSpeed) + 1) % speeds.length;
+        state.simSpeed = speeds[nextIdx];
+        e.target.textContent = state.simSpeed + 'x';
+        showToast(`Simulation speed: ${state.simSpeed}x`);
+      });
+
+      document.getElementById('btn-spawn-agent').addEventListener('click', () => {
+        const ag = spawnAgent('User');
+        showToast(`Spawned ${ag.name} + ${ag.building.storeys}-storey tower`);
+      });
+
+      document.getElementById('btn-learn-now').addEventListener('click', () => {
+        if (state.agents.length === 0) return;
+        const ag = state.agents[Math.floor(Math.random() * state.agents.length)];
+        learnSkillOnline(ag);
+      });
+
+      document.getElementById('form-teach-topic').addEventListener('submit', (e) => {
+        e.preventDefault();
+        const inp = document.getElementById('input-teach-topic');
+        const mode = document.getElementById('select-cmd-mode').value;
+        const text = inp.value.trim();
+        if (!text || state.agents.length === 0) return;
+        inp.value = '';
+
+        // Pick followed agent, or named agent in text, or random
+        let ag = state.followedAgentId ? state.agents.find(a => a.id === state.followedAgentId) : null;
+        if (!ag) {
+          ag = state.agents.find(a => text.toLowerCase().includes(a.name.toLowerCase())) ||
+               state.agents[Math.floor(Math.random() * state.agents.length)];
+        }
+
+        if (mode === 'teach') {
+          learnSkillOnline(ag, text);
+          showToast(`${ag.name} is researching "${text}" online!`);
+        } else {
+          addNote('chat', `You -> ${ag.name}: "${text}"`);
+          showThought(ag, 'Thinking with Coarena...', 'reply');
+
+          fetch('/api/chat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ message: text, agentName: ag.name, provider: llmProviderState.provider, model: llmProviderState.model })
+          })
+            .then(async response => {
+              const data = await response.json();
+              if (!response.ok) throw new Error(data.detail || data.error || 'Chat request failed');
+              return data;
+            })
+            .then(data => {
+              const reply = data.reply || 'I could not generate a response.';
+              showThought(ag, reply, 'reply');
+              addNote('chat', `${ag.name} -> You: "${reply}"`);
+              playChime(620, 0.08, 'sine');
+            })
+            .catch(error => {
+              const fallback = 'Coarena is unavailable right now. Please try again shortly.';
+              showThought(ag, fallback, 'reply');
+              addNote('chat', `${ag.name} -> You: "${fallback}" (${error.message})`);
+            });
+        }
+      });
+
+      document.getElementById('btn-pov-cam').addEventListener('click', (e) => {
+        state.povMode = !state.povMode;
+        e.target.textContent = state.povMode ? '3rd Person' : 'Bot POV';
+        const ag = state.agents.find(a => a.id === state.followedAgentId);
+        if (ag) updateCamBanner(ag.name);
+        showToast(state.povMode ? 'First-person Bot POV active' : 'Orbit follow active');
+      });
+
+      document.getElementById('btn-focus-rimaru').addEventListener('click', () => {
+        state.followedAgentId = null;
+        camCtrl.target.set(0, 14, 0);
+        camCtrl.spherical.radius = 85;
+        updateCamBanner(null);
+        showToast('Focused on Rimaru (Central Tower)');
+      });
+
+      document.getElementById('btn-toggle-labels').addEventListener('click', (e) => {
+        state.labelsEnabled = !state.labelsEnabled;
+        e.target.textContent = state.labelsEnabled ? 'Labels: On' : 'Labels: Off';
+      });
+
+      document.getElementById('btn-toggle-sound').addEventListener('click', (e) => {
+        state.soundEnabled = !state.soundEnabled;
+        e.target.textContent = state.soundEnabled ? 'Audio: On' : 'Audio: Off';
+        if (state.soundEnabled) playChime(600, 0.08, 'sine');
+      });
+
+      document.getElementById('btn-free-cam').addEventListener('click', () => {
+        state.followedAgentId = null;
+        updateCamBanner(null);
+      });
+
+      document.getElementById('btn-toggle-panel').addEventListener('click', () => {
+        state.panelOpen = !state.panelOpen;
+        sidePanel.style.transform = state.panelOpen ? 'translateX(0)' : 'translateX(110%)';
+      });
+
+      const tabs = [
+        { btn: 'tab-notepad', view: 'view-notepad' },
+        { btn: 'tab-agents', view: 'view-agents' },
+        { btn: 'tab-settings', view: 'view-settings' }
+      ];
+      tabs.forEach(t => {
+        document.getElementById(t.btn).addEventListener('click', () => {
+          tabs.forEach(o => {
+            const b = document.getElementById(o.btn);
+            const v = document.getElementById(o.view);
+            if (o.btn === t.btn) {
+              b.className = 'flex-1 py-2.5 text-xs font-semibold text-cyan-300 border-b-2 border-cyan-400 cursor-pointer';
+              v.classList.remove('hidden');
+              v.classList.add('flex');
+            } else {
+              b.className = 'flex-1 py-2.5 text-xs font-semibold text-slate-400 hover:text-slate-200 border-b-2 border-transparent cursor-pointer';
+              v.classList.add('hidden');
+              v.classList.remove('flex');
+            }
+          });
+          if (t.btn === 'tab-agents') {
+            renderAgentsList();
+            drawRelationshipGraph();
+          }
+        });
+      });
+
+      document.querySelectorAll('.np-filter').forEach(btn => {
+        btn.addEventListener('click', () => {
+          state.filter = btn.dataset.filter;
+          document.querySelectorAll('.np-filter').forEach(b => {
+            b.className = b === btn
+              ? 'np-filter px-2 py-1 rounded bg-cyan-500/30 text-cyan-200 font-medium cursor-pointer'
+              : 'np-filter px-2 py-1 rounded bg-slate-800 text-slate-400 hover:text-slate-200 cursor-pointer';
+          });
+          renderNotepad();
+        });
+      });
+
+      document.getElementById('btn-clear-notepad').addEventListener('click', () => {
+        state.notepad = [];
+        notepadEl.innerHTML = '';
+        showToast('Notepad cleared');
+      });
+
+      document.getElementById('btn-download-notepad').addEventListener('click', () => {
+        const lines = state.notepad.map(n => `[${n.time}] [${n.category.toUpperCase()}] ${n.text}`);
+        const blob = new Blob([lines.join('\n')], { type: 'text/plain' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'rimaru_agent_notepad.txt';
+        a.click();
+        URL.revokeObjectURL(url);
+        showToast('Downloaded rimaru_agent_notepad.txt');
+      });
+
+      document.getElementById('slider-exp-rate').addEventListener('input', (e) => {
+        state.expansionRate = parseFloat(e.target.value);
+        document.getElementById('lbl-exp-rate').textContent = state.expansionRate.toFixed(2) + ' u/s';
+      });
+
+      document.getElementById('slider-thought-dur').addEventListener('input', (e) => {
+        state.thoughtDuration = parseFloat(e.target.value);
+        document.getElementById('lbl-thought-dur').textContent = state.thoughtDuration.toFixed(1) + ' s';
+      });
+
+      document.getElementById('slider-agent-speed').addEventListener('input', (e) => {
+        state.agentSpeedMult = parseFloat(e.target.value);
+        document.getElementById('lbl-agent-speed').textContent = state.agentSpeedMult.toFixed(1) + 'x';
+      });
+
+      document.getElementById('slider-sky-time').addEventListener('input', (e) => {
+        state.skyTime = parseInt(e.target.value, 10);
+        updateSkyColors(state.skyTime);
+      });
+
+      document.getElementById('chk-sky-cycle').addEventListener('change', (e) => {
+        state.skyCycle = e.target.checked;
+        showToast(state.skyCycle ? 'Auto Day/Night cycle enabled' : 'Auto Day/Night cycle paused');
+      });
+
+      document.getElementById('select-weather').addEventListener('change', (e) => {
+        state.weather = e.target.value;
+        if (state.weather === 'clear') {
+          weatherMat.opacity = 0.0;
+        } else if (state.weather === 'rain') {
+          weatherMat.color.setHex(0x38bdf8);
+          weatherMat.size = 0.65;
+          weatherMat.opacity = 0.72;
+        } else {
+          weatherMat.color.setHex(0xe0f2fe);
+          weatherMat.size = 1.1;
+          weatherMat.opacity = 0.85;
+        }
+        addNote('world', `Weather shifted to ${state.weather.toUpperCase()}.`);
+        showToast(`Weather: ${state.weather}`);
+      });
+
+      document.getElementById('btn-save-local').addEventListener('click', () => {
+        try {
+          const payload = {
+            version: 1,
+            savedAt: new Date().toISOString(),
+            world: {
+              worldRadius: state.worldRadius,
+              maxRadius: state.maxRadius,
+              expansionRate: state.expansionRate,
+              thoughtDuration: state.thoughtDuration,
+              agentSpeedMult: state.agentSpeedMult,
+              simSpeed: state.simSpeed,
+              skyTime: state.skyTime,
+              skyCycle: state.skyCycle,
+              weather: state.weather,
+              totalDistance: state.totalDistance,
+              totalChats: state.totalChats,
+              nextAgentIndex: state.nextAgentIndex,
+              llmProvider: llmProviderState.provider,
+              llmModel: llmProviderState.model,
+              llmDecisionsEnabled: llmProviderState.decisionsEnabled
+            },
+            agents: state.agents.map(a => ({
+              id: a.id,
+              name: a.name,
+              role: a.role.name,
+              personality: a.personality,
+              color: a.color,
+              x: a.x,
+              z: a.z,
+              heading: a.heading,
+              targetX: a.targetX,
+              targetZ: a.targetZ,
+              speed: a.speed,
+              distanceTraveled: a.distanceTraveled,
+              stepAccum: a.stepAccum,
+              walkPhase: a.walkPhase,
+              energy: a.energy,
+              credits: a.credits,
+              skills: a.skills,
+              mind: {
+                ...a.mind,
+                memories: Array.isArray(a.mind.memories)
+                  ? a.mind.memories.slice(-20)
+                  : Array.from(a.mind.memories || []).slice(-20)
+              },
+              building: { x: a.building.x, z: a.building.z, storeys: a.building.storeys }
+            }))
+          };
+          localStorage.setItem('rimaru_3d_world_save', JSON.stringify(payload));
+          fetch('/api/save', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+          }).catch(() => {});
+          showToast('Saved world state to browser + Docker storage');
+          addNote('world', `Saved snapshot (${state.agents.length} agents, R=${state.worldRadius.toFixed(0)}m) to browser.`);
+        } catch (_) {
+          showToast('Browser storage unavailable in preview');
+        }
+      });
+
+      document.getElementById('btn-load-local').addEventListener('click', async () => {
+        try {
+          let raw = null;
+          try {
+            const serverResponse = await fetch('/api/save');
+            if (serverResponse.ok) raw = JSON.stringify(await serverResponse.json());
+          } catch (_) {}
+          raw = raw || localStorage.getItem('rimaru_3d_world_save');
+          if (!raw) {
+            showToast('No saved world found in this browser');
+            return;
+          }
+          const payload = JSON.parse(raw);
+          if (!payload || payload.version !== 1 || !payload.world || !Array.isArray(payload.agents)) {
+            showToast('Saved world is incompatible or corrupted');
+            return;
+          }
+
+          for (const agent of state.agents) {
+            scene.remove(agent.mesh);
+            const bubble = state.thoughtBubbles.get(agent.id);
+            if (bubble) bubble.remove();
+            const buildingLabel = state.buildingLabels.get(agent.building.id);
+            if (buildingLabel) buildingLabel.el.remove();
+          }
+          for (const building of state.buildings) scene.remove(building.group);
+          state.agents = [];
+          state.buildings = [];
+          state.obstacles = [{ x: 0, z: 0, r: 7.4, type: 'Rimaru' }];
+          state.buildingLabels.forEach(entry => entry.el.remove());
+          state.buildingLabels.clear();
+          state.thoughtBubbles.clear();
+
+          Object.assign(state, payload.world);
+          state.worldRadius = Math.max(75, Math.min(state.maxRadius || 340, Number(payload.world.worldRadius) || 75));
+          state.nextAgentIndex = Number(payload.world.nextAgentIndex) || payload.agents.length;
+          state.running = true;
+          state.filter = 'all';
+          state.followedAgentId = null;
+
+          if (payload.world.llmProvider) {
+            llmProviderState.provider = payload.world.llmProvider;
+            llmProviderState.model = payload.world.llmModel || '';
+            llmProviderState.decisionsEnabled = payload.world.llmDecisionsEnabled === true;
+            const providerSelect = document.getElementById('select-llm-provider');
+            const checkbox = document.getElementById('chk-llm-decisions');
+            if (providerSelect) providerSelect.value = llmProviderState.provider;
+            if (checkbox) {
+              checkbox.checked = llmProviderState.decisionsEnabled;
+              checkbox.disabled = !llmProviderState.decisionsEnabled;
+            }
+          }
+
+          groundMesh.scale.set(state.worldRadius, 1, state.worldRadius);
+          frontierRing.scale.set(state.worldRadius, 1, state.worldRadius);
+          updateMountains();
+          extendRiverTo(state.worldRadius);
+
+          for (const saved of payload.agents.slice(0, 40)) {
+            const role = ROLES.find(r => r.name === saved.role) || ROLES[0];
+            const x = Number.isFinite(saved.x) ? saved.x : 0;
+            const z = Number.isFinite(saved.z) ? saved.z : 0;
+            const mesh = createHumanoidBotMesh(saved.color || COLORS[0], saved.id, role.name);
+            mesh.position.set(x, 0, z);
+            mesh.rotation.y = Number(saved.heading) || 0;
+
+            const agent = {
+              id: String(saved.id || 'ag_loaded_' + state.nextAgentIndex++),
+              name: String(saved.name || 'Loaded Agent').slice(0, 40),
+              color: Number(saved.color) || COLORS[0],
+              role,
+              personality: String(saved.personality || 'Curious Explorer'),
+              x,
+              z,
+              heading: Number(saved.heading) || 0,
+              targetX: Number(saved.targetX) || x,
+              targetZ: Number(saved.targetZ) || z,
+              speed: Number(saved.speed) || 5,
+              distanceTraveled: Number(saved.distanceTraveled) || 0,
+              stepAccum: Number(saved.stepAccum) || 0,
+              walkPhase: Number(saved.walkPhase) || 0,
+              energy: Math.max(0, Math.min(100, Number(saved.energy) || 100)),
+              credits: Math.max(0, Number(saved.credits) || 0),
+              skills: Array.isArray(saved.skills) ? saved.skills.map(s => String(s)).slice(0, 30) : [],
+              mind: {
+                goal: saved.mind?.goal || 'Explore & find other agents',
+                lastThought: saved.mind?.lastThought || 'Loaded from browser.',
+                chatCooldown: Number(saved.mind?.chatCooldown) || 1,
+                learnCooldown: Number(saved.mind?.learnCooldown) || 8,
+                buildCooldown: Number(saved.mind?.buildCooldown) || 24,
+                state: ['EXPLORING', 'RECHARGING', 'TALKING', 'LISTENING'].includes(saved.mind?.state) ? saved.mind.state : 'EXPLORING',
+                partnerId: null,
+                goal: String(saved.mind?.goal || 'EXPLORE'),
+                emotion: String(saved.mind?.emotion || 'curious'),
+                will: Math.max(0, Math.min(1, Number(saved.mind?.will) || 0.75)),
+                curiosity: Math.max(0, Math.min(100, Number(saved.mind?.curiosity) || 70)),
+                social: Math.max(0, Math.min(100, Number(saved.mind?.social) || 55)),
+                confidence: Math.max(0, Math.min(100, Number(saved.mind?.confidence) || 60)),
+                rest: Math.max(0, Math.min(100, Number(saved.mind?.rest) || 80)),
+                relationships: saved.mind?.relationships && typeof saved.mind.relationships === 'object' ? saved.mind.relationships : {},
+                memories: Array.isArray(saved.mind?.memories) ? saved.mind.memories.slice(-20) : [],
+                decisionCooldown: Number(saved.mind?.decisionCooldown) || 8,
+                llmDeciding: false
+              },
+              mesh,
+              building: null
+            };
+
+            const bx = Number(saved.building?.x) || x;
+            const bz = Number(saved.building?.z) || z;
+            agent.building = createBuildingForAgent(agent, bx, bz);
+            rebuildBuildingStoreys(agent.building, Number(saved.building?.storeys) || agent.skills.length + 1);
+            state.agents.push(agent);
+          }
+
+          document.getElementById('slider-exp-rate').value = state.expansionRate;
+          document.getElementById('lbl-exp-rate').textContent = state.expansionRate.toFixed(2) + ' u/s';
+          document.getElementById('slider-thought-dur').value = state.thoughtDuration;
+          document.getElementById('lbl-thought-dur').textContent = state.thoughtDuration.toFixed(1) + ' s';
+          document.getElementById('slider-agent-speed').value = state.agentSpeedMult;
+          document.getElementById('lbl-agent-speed').textContent = state.agentSpeedMult.toFixed(1) + 'x';
+          document.getElementById('slider-sky-time').value = Math.round(state.skyTime);
+          document.getElementById('chk-sky-cycle').checked = state.skyCycle;
+          document.getElementById('select-weather').value = state.weather;
+          document.getElementById('btn-sim-speed').textContent = state.simSpeed + 'x';
+          updateSkyColors(state.skyTime);
+          updateCamBanner(null);
+          renderAgentsList();
+          renderNotepad();
+          drawMinimap();
+          addNote('world', `Loaded saved world (${state.agents.length} agents, R=${state.worldRadius.toFixed(0)}m).`);
+          showToast('Saved world loaded successfully');
+        } catch (_) {
+          showToast('Could not load the saved world');
+        }
+      });
+
+      document.getElementById('btn-export-world').addEventListener('click', () => {
+        const snapshot = {
+          exportedAt: new Date().toISOString(),
+          worldRadius: state.worldRadius,
+          totalDistance: state.totalDistance,
+          totalChats: state.totalChats,
+          megaLandmarks: state.megaLandmarks.map(m => ({ x: m.x, z: m.z, builders: m.builders })),
+          agents: state.agents.map(a => ({
+            name: a.name,
+            personality: a.personality,
+            skills: a.skills,
+            storeys: a.building.storeys,
+            credits: Math.floor(a.credits),
+            energy: Math.round(a.energy),
+            distanceTraveled: Math.round(a.distanceTraveled)
+          }))
+        };
+        const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'rimaru_world_snapshot.json';
+        a.click();
+        URL.revokeObjectURL(url);
+        showToast('Exported rimaru_world_snapshot.json');
+      });
+
+      document.getElementById('btn-boost-area').addEventListener('click', () => {
+        const prev = state.worldRadius;
+        state.worldRadius = Math.min(state.maxRadius, state.worldRadius + 15);
+        groundMesh.scale.set(state.worldRadius, 1, state.worldRadius);
+        frontierRing.scale.set(state.worldRadius, 1, state.worldRadius);
+        updateMountains();
+        extendRiverTo(state.worldRadius);
+        const { addedTrees, addedLandmarks } = populateFeaturesInRing(prev, state.worldRadius - 2, 24);
+        addNote('world', `Manual Area Boost! Radius -> ${state.worldRadius.toFixed(0)}m (+${addedTrees} trees, +${addedLandmarks} landmarks).`);
+        if (state.agents.length < 40) {
+          spawnAgent('Area Boost', true);
+        }
+        showToast(`Area boosted to R=${state.worldRadius.toFixed(0)}m`);
+      });
+
+      document.getElementById('btn-boost-distance').addEventListener('click', () => {
+        state.agentSpeedMult = Math.min(3.0, +(state.agentSpeedMult + 0.4).toFixed(1));
+        document.getElementById('slider-agent-speed').value = state.agentSpeedMult;
+        document.getElementById('lbl-agent-speed').textContent = state.agentSpeedMult.toFixed(1) + 'x';
+        state.agents.forEach(a => pickNewTarget(a));
+        addNote('move', `Boosted all agents' exploration range & speed to ${state.agentSpeedMult}x.`);
+        showToast(`Exploration speed boosted to ${state.agentSpeedMult}x`);
+      });
+
+      window.addEventListener('keydown', (e) => {
+        if (document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'SELECT')) return;
+        state.keysPressed[e.code] = true;
+      });
+      window.addEventListener('keyup', (e) => {
+        state.keysPressed[e.code] = false;
+      });
+
+      window.addEventListener('resize', () => {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+      });
+
+      const llmProviderState = { provider: 'groq', model: '', circuitOpenUntil: 0, decisionsEnabled: false };
+      const neuralLink = { connected: false, testing: false, enabled: false };
+
+      function setNeuralLinkEnabled(enabled) {
+        neuralLink.enabled = Boolean(enabled && neuralLink.connected);
+        llmProviderState.decisionsEnabled = neuralLink.enabled;
+        const checkbox = document.getElementById('chk-llm-decisions');
+        if (checkbox) {
+          checkbox.disabled = !neuralLink.connected;
+          checkbox.checked = neuralLink.enabled;
+        }
+        showToast(neuralLink.enabled ? 'Neural link enabled' : 'Neural link disabled');
+      }
+      const LLM_DEFAULT_MODELS = {
+        groq: ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'],
+        coarena: ['gpt-4o-mini']
+      };
+
+      async function loadLlmModels(provider = llmProviderState.provider) {
+        if (Date.now() < llmProviderState.circuitOpenUntil) {
+          const status = document.getElementById('llm-provider-status');
+          const modelSelect = document.getElementById('select-llm-model');
+          if (modelSelect) {
+            modelSelect.innerHTML = '';
+            for (const model of (LLM_DEFAULT_MODELS[provider] || ['Provider default'])) {
+              const option = document.createElement('option');
+              option.value = model;
+              option.textContent = model;
+              modelSelect.appendChild(option);
+            }
+          }
+          if (status) status.textContent = `${provider} temporarily unavailable — local fallback active`;
+          return;
+        }
+        const providerSelect = document.getElementById('select-llm-provider');
+        const modelSelect = document.getElementById('select-llm-model');
+        const status = document.getElementById('llm-provider-status');
+        providerSelect.value = provider;
+        modelSelect.innerHTML = '<option value="">Loading models...</option>';
+        status.textContent = `Checking ${provider}...`;
+
+        try {
+          const response = await fetch(`/api/models?provider=${encodeURIComponent(provider)}`);
+          const data = await response.json();
+          if (!response.ok) throw new Error(data.error || 'Model discovery failed');
+
+          modelSelect.innerHTML = '';
+          if (!data.models.length) {
+            modelSelect.innerHTML = '<option value="">Use provider default</option>';
+          } else {
+            for (const model of data.models) {
+              const option = document.createElement('option');
+              option.value = model;
+              option.textContent = model;
+              modelSelect.appendChild(option);
+            }
+          }
+          llmProviderState.provider = provider;
+          llmProviderState.circuitOpenUntil = 0;
+          status.textContent = `${provider} ready — ${data.models.length} models found`;
+          refreshCoarenaStatus();
+        } catch (error) {
+          llmProviderState.circuitOpenUntil = Date.now() + 60000;
+          modelSelect.innerHTML = '<option value="">Use provider default</option>';
+          status.textContent = `${provider} unavailable: ${error.message}`;
+        }
+      }
+
+      async function selectLlmProvider(provider, model = '') {
+        llmProviderState.provider = provider;
+        llmProviderState.model = model;
+        try {
+          const response = await fetch('/api/provider', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ provider, model })
+          });
+          const data = await response.json();
+          if (!response.ok) throw new Error(data.error || 'Provider switch failed');
+          showToast(`Switched to ${provider}: ${data.model}`);
+          refreshCoarenaStatus();
+        } catch (error) {
+          showToast(error.message);
+        }
+      }
+
+      async function refreshCoarenaStatus() {
+        const dot = document.getElementById('net-dot');
+        const label = document.getElementById('net-status');
+        try {
+          const response = await fetch('/api/status');
+          const data = await response.json();
+          if (response.ok) {
+            dot.className = 'w-2 h-2 rounded-full bg-emerald-400';
+            llmProviderState.provider = data.provider || llmProviderState.provider;
+            llmProviderState.model = data.model || '';
+            label.textContent = (data.provider || 'AI') + ': ' + (data.model || 'Ready');
+          } else {
+            dot.className = 'w-2 h-2 rounded-full bg-amber-400';
+            label.textContent = 'Coarena unavailable';
+          }
+        } catch (_) {
+          dot.className = 'w-2 h-2 rounded-full bg-rose-400';
+          label.textContent = 'Coarena offline';
+        }
+      }
+
+      // ==========================================
+      // 15. INITIAL WORLD BOOTSTRAP
+      // ==========================================
+      extendRiverTo(state.worldRadius);
+      createRoad(0, 0, 44, 0);
+      createRoad(0, 0, 0, -48);
+      state.roadNodes.push({ x: 44, z: 0 }, { x: 0, z: -48 });
+      populateFeaturesInRing(16, state.worldRadius - 3, 58);
+
+      for (let i = 0; i < 6; i++) {
+        spawnAgent(null);
+      }
+      addNote('world', 'Rimaru Central Tower (32 storeys) initialized at (0, 0).');
+      requestAnimationFrame(() => {
+        const loading = document.getElementById('loading-screen');
+        if (loading) {
+          loading.style.opacity = '0';
+          setTimeout(() => loading.remove(), 500);
+        }
+      });
+      refreshCoarenaStatus();
+      loadLlmModels(llmProviderState.provider);
+      drawMinimap();
+      requestAnimationFrame(animate);
+    })();

@@ -1,0 +1,30 @@
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.venv/
+venv/
+
+# Docker/local runtime
+data/
+*.log
+
+# Unrelated local project files
+ll/
+rimaru_3d_autonomous_agent_world.html
+disable_llm_calls.patch
+check_coarena.py
+split_app.py
+run.bat
+
+# Editors/OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
