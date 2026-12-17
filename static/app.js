@@ -1417,6 +1417,8 @@
           color,
           role,
           personality,
+          generation: 1,
+          lineageRoot: name,
           x: startX,
           z: startZ,
           heading: spawnAngle,
@@ -1598,6 +1600,176 @@
           state.followedAgentId = player.id;
         }
         return player;
+      }
+
+      // ==========================================
+      // 8b. AGENT LINEAGES / EVOLUTION
+      // ==========================================
+      const clamp01 = (v) => Math.max(0, Math.min(1, v));
+      const LIN_MAX_AGE = 8;
+      const LIN_GLOBAL_COOLDOWN_MS = 75000;
+      const LIN_PARENT_COOLDOWN_MS = 90000;
+
+      function evolutionScore(agent) {
+        return (agent.skills?.length || 0) * 120 + (agent.credits || 0) + (agent.generation || 1) * 60 + (agent.energy || 0) * 0.4;
+      }
+
+      function findSpotNear(originX, originZ, minR, maxR) {
+        for (let attempt = 0; attempt < 80; attempt++) {
+          const angle = Math.random() * Math.PI * 2;
+          const r = minR + Math.random() * (maxR - minR);
+          const x = originX + Math.cos(angle) * r;
+          const z = originZ + Math.sin(angle) * r;
+          if (Math.hypot(x, z) > state.worldRadius - 6) continue;
+          if (Math.abs(x - riverXAtZ(z)) < 8) continue;
+          if (Math.abs(z - river2ZAtX(x)) < 7) continue;
+          if (state.buildings.some(b => Math.hypot(b.x - x, b.z - z) < 11)) continue;
+          if (state.agents.some(a => Math.hypot(a.x - x, a.z - z) < 5)) continue;
+          return { x, z };
+        }
+        const fallbackR = Math.max(2, state.worldRadius - 12);
+        return { x: (originX / Math.max(1, Math.hypot(originX, originZ))) * fallbackR, z: (originZ / Math.max(1, Math.hypot(originX, originZ))) * fallbackR };
+      }
+
+      function plantLineageGrove(x, z) {
+        const target = 3 + Math.floor(Math.random() * 3);
+        let planted = 0;
+        for (let i = 0; i < target * 4 && planted < target; i++) {
+          const angle = Math.random() * Math.PI * 2;
+          const r = 5 + Math.random() * 6;
+          const gx = x + Math.cos(angle) * r;
+          const gz = z + Math.sin(angle) * r;
+          if (Math.hypot(gx - x, gz - z) < 6) continue;
+          if (Math.abs(gx - riverXAtZ(gz)) < 6) continue;
+          if (Math.abs(gz - river2ZAtX(gx)) < 5) continue;
+          if (state.buildings.some(b => Math.hypot(b.x - gx, b.z - gz) < 6)) continue;
+          spawnTree(gx, gz);
+          planted++;
+        }
+        return planted;
+      }
+
+      function spawnOffspring(parent, now = performance.now(), bypassGlobalCooldown = false) {
+        if (!parent || parent.isPlayer) return null;
+        if (state.agents.length >= 40) return null;
+        if ((parent.nextLineageAt || 0) > now) return null;
+        if ((parent.skills?.length || 0) < 3 || (parent.credits || 0) < 20) return null;
+        if (state.agents.filter(a => (a.generation || 1) > 1).length >= LIN_MAX_AGE) return null;
+        if (!bypassGlobalCooldown && (now - (state.lastLineageAt || 0)) < LIN_GLOBAL_COOLDOWN_MS) return null;
+
+        parent.nextLineageAt = now + LIN_PARENT_COOLDOWN_MS;
+        state.lastLineageAt = now;
+
+        const gen = (parent.generation || 1) + 1;
+        const root = parent.lineageRoot || parent.name;
+        const id = 'ag_' + (state.nextAgentIndex++);
+        const name = `${root}-${gen}`;
+        const childSkills = [...(parent.skills || [])].slice(0, 2);
+        let mutation = null;
+        if (Math.random() < 0.65) {
+          const unlearned = SKILL_POOL.filter(s => !childSkills.includes(s.name));
+          if (unlearned.length) {
+            mutation = unlearned[Math.floor(Math.random() * unlearned.length)].name;
+            childSkills.push(mutation);
+          }
+        }
+
+        const spot = findSpotNear(parent.x, parent.z, 9, 16);
+        const heading = Math.random() * Math.PI * 2;
+        const mesh = createHumanoidBotMesh(parent.color, id, parent.role?.name || 'Scout');
+        mesh.position.set(spot.x, 0, spot.z);
+        mesh.rotation.y = heading;
+
+        const child = {
+          id,
+          name,
+          color: parent.color,
+          role: parent.role,
+          personality: parent.personality,
+          lineageRoot: root,
+          generation: gen,
+          x: spot.x,
+          z: spot.z,
+          y: 0,
+          heading,
+          chatHistory: [],
+          targetX: spot.x,
+          targetZ: spot.z,
+          pathQueue: [],
+          pathTargetKey: '',
+          speed: (parent.speed || 5) * (0.95 + Math.random() * 0.15),
+          distanceTraveled: 0,
+          stepAccum: 0,
+          stuckTime: 0,
+          stuckRecoveryCooldown: 0,
+          commonSense: {
+            ...(parent.commonSense || {}),
+            lastSafePosition: { x: spot.x, z: spot.z },
+            routeMemory: []
+          },
+          lastProgressX: spot.x,
+          lastProgressZ: spot.z,
+          walkPhase: Math.random() * Math.PI * 2,
+          energy: 85,
+          credits: 8,
+          skills: childSkills,
+          mind: {
+            goal: 'EXPLORE',
+            lastThought: `Born from ${parent.name} — generation ${gen}.`,
+            chatCooldown: 2,
+            learnCooldown: 6,
+            buildCooldown: 20,
+            state: 'EXPLORING',
+            partnerId: null,
+            emotion: 'curious',
+            will: clamp01((parent.mind?.will || 0.75) + (Math.random() - 0.5) * 0.2),
+            curiosity: clamp01((parent.mind?.curiosity || 70) + (Math.random() - 0.5) * 20),
+            social: clamp01((parent.mind?.social || 55) + (Math.random() - 0.5) * 20),
+            confidence: clamp01((parent.mind?.confidence || 60) + (Math.random() - 0.5) * 20),
+            rest: 80,
+            relationships: {},
+            memories: [{ event: `Born from ${parent.name} (generation ${gen})`, importance: 3 }],
+            decisionCooldown: 6,
+            llmDeciding: false
+          },
+          mesh,
+          building: null,
+          job: parent.job || jobForRole(parent.role?.name),
+          work: { status: 'idle', progress: 0, task: null },
+          waveUntil: 0,
+          sleeping: false,
+          forcedWorkUntil: 0,
+          nextLineageAt: 0
+        };
+
+        child.building = createBuildingForAgent(child, spot.x, spot.z);
+        rebuildBuildingStoreys(child.building, childSkills.length + 1);
+        state.agents.push(child);
+
+        const grove = plantLineageGrove(spot.x, spot.z);
+        spawnBeam(parent.x, 2.7, parent.z, spot.x, 2.7, spot.z, 0xa855f7, 2.2);
+        spawnParticles(spot.x, 3, spot.z, 0xa855f7, 20);
+        playChime(660, 0.12, 'triangle');
+        addNote('evolution', `${name} (gen ${gen}) split from ${parent.name}, inheriting [${childSkills.join(', ')}]${mutation ? ` + mutation ${mutation}` : ''}. ${grove} grove tree(s) planted near (${spot.x.toFixed(0)}, ${spot.z.toFixed(0)}).`);
+        showThought(child, `I am ${name}, born of ${parent.name}.`, 'learning');
+        renderAgentsList();
+        return child;
+      }
+
+      function maybeFoundLineages(dt, now) {
+        state.lineageTimer = (state.lineageTimer ?? 5) - dt;
+        if (state.lineageTimer > 0) return;
+        state.lineageTimer = 5 + Math.random() * 4;
+        if (state.agents.length >= 40) return;
+        if ((now - (state.lastLineageAt || 0)) < LIN_GLOBAL_COOLDOWN_MS) return;
+        if (state.agents.filter(a => (a.generation || 1) > 1).length >= LIN_MAX_AGE) return;
+        const mature = state.agents.filter(a => !a.isPlayer
+          && (a.skills?.length || 0) >= 3
+          && (a.credits || 0) >= 20
+          && (a.nextLineageAt || 0) <= now);
+        if (!mature.length) return;
+        mature.sort((a, b) => evolutionScore(b) - evolutionScore(a));
+        if (Math.random() < 0.75) spawnOffspring(mature[0], now);
       }
 
       // ==========================================
@@ -2134,6 +2306,7 @@
         };
         const tasksDone = state.workStats.tasks || 0;
         const greetings = state.workStats.greetings || 0;
+        const lineageCount = state.agents.filter(a => (a.generation || 1) > 1).length;
         summaryEl.innerHTML = `
           <div class="grid grid-cols-2 gap-1.5">
             <div class="rounded-lg bg-slate-900/80 border border-slate-700/60 p-2">
@@ -2153,6 +2326,11 @@
             <div class="rounded-lg bg-slate-900/80 border border-slate-700/60 p-2">
               <div class="text-[9px] text-slate-400">Code projects shipped</div>
               <div class="text-sm font-semibold text-purple-300">${(state.artifacts.code || []).length}</div>
+            </div>
+            <div class="rounded-lg bg-slate-900/80 border border-purple-500/30 p-2">
+              <div class="text-[9px] text-slate-400">Lineages</div>
+              <div class="text-sm font-semibold text-purple-300">${lineageCount}</div>
+              <div class="text-[9px] text-slate-500">${lineageCount ? 'agents have split' : 'no splits yet'}</div>
             </div>
           </div>`;
 
@@ -2905,6 +3083,7 @@
           } else if ((!state.followedAgentId || !state.agents.some(a => a.id === state.followedAgentId)) && !state.manualCam) {
             state.followedAgentId = player.id;
           }
+          maybeFoundLineages(dt, now);
           if (state.worldRadius < state.maxRadius && state.expansionRate > 0) {
             state.worldRadius = Math.min(state.maxRadius, state.worldRadius + state.expansionRate * dt);
             groundMesh.scale.set(state.worldRadius, 1, state.worldRadius);
@@ -3361,16 +3540,17 @@
                 <span class="w-2.5 h-2.5 rounded-full" style="background:${hex}"></span>
                 <span class="font-semibold text-xs text-white">${escapeHtml(ag.name)}</span>
                 ${ag.isPlayer ? '<span class="px-1.5 py-0.5 rounded border border-cyan-400/40 bg-cyan-500/30 text-[9px] font-bold text-cyan-100">YOU</span>' : ''}
+                ${ag.generation && ag.generation > 1 ? '<span class="px-1.5 py-0.5 rounded border border-purple-400/40 bg-purple-500/25 text-[9px] font-bold text-purple-200">G' + ag.generation + '</span>' : ''}
                 <span class="px-1.5 py-0.5 rounded border text-[9px] font-semibold ${ag.role.badgeClass}">${ag.role.name}</span>
                 <span class="px-1.5 py-0.5 rounded border text-[9px] font-medium ${ag.job?.badge || 'bg-slate-700/40 text-slate-300 border-slate-600/40'}">${escapeHtml(ag.job?.title || 'Worker')}</span>
                 <span class="px-1.5 py-0.5 rounded text-[9px] font-medium ${stateBadgeClass}">${ag.mind.state}</span>
               </div>
-              <div class="flex gap-1 shrink-0 items-center">
+              <div class="flex flex-wrap gap-1 shrink-0 items-center justify-end">
                 ${ag.isPlayer
                   ? '<span class="text-[9px] font-medium text-cyan-300/80">WASD / Arrows to move</span>'
                   : `<button class="learn-agent-btn px-1.5 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-300 text-[10px] cursor-pointer" data-id="${ag.id}">Learn</button>
                 <button class="build-agent-btn px-1.5 py-0.5 rounded bg-purple-500/20 hover:bg-purple-500/35 text-purple-300 text-[10px] cursor-pointer" data-id="${ag.id}">+Bot</button>
-                <button class="follow-btn px-2 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/35 text-cyan-300 text-[10px] cursor-pointer" data-id="${ag.id}">Follow</button>`}
+                <button class="follow-btn px-2 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/35 text-cyan-300 text-[10px] cursor-pointer" data-id="${ag.id}">Follow</button>${!ag.isPlayer && (ag.skills?.length || 0) >= 3 && state.agents.length < 40 ? '<button class="seed-agent-btn px-1.5 py-0.5 rounded bg-purple-500/25 hover:bg-purple-500/40 text-purple-200 text-[10px] cursor-pointer" data-id="' + ag.id + '">Seed</button>' : ''}`}
               </div>
             </div>
             ${workLine}
@@ -3409,6 +3589,12 @@
           btn.addEventListener('click', () => {
             const ag = state.agents.find(a => a.id === btn.dataset.id);
             if (ag) spawnAgent(ag.name);
+          });
+        });
+        agentsListEl.querySelectorAll('.seed-agent-btn').forEach(btn => {
+          btn.addEventListener('click', () => {
+            const ag = state.agents.find(a => a.id === btn.dataset.id);
+            if (ag && !spawnOffspring(ag, performance.now(), true)) showToast('This agent is not ready to found a lineage yet');
           });
         });
       }
@@ -4658,6 +4844,8 @@
             name: a.name,
             role: a.role.name,
             personality: a.personality,
+            generation: a.generation || 1,
+            lineageRoot: a.lineageRoot || a.name,
             color: a.color,
             x: a.x,
             z: a.z,
@@ -4886,6 +5074,8 @@
               color: Number(saved.color) || COLORS[0],
               role,
               personality: String(saved.personality || 'Curious Explorer'),
+              generation: saved.generation || 1,
+              lineageRoot: saved.lineageRoot || saved.name,
               x,
               z,
               heading: Number(saved.heading) || 0,
@@ -5238,6 +5428,8 @@
             color: Number(agentData.color) || COLORS[0],
             role,
             personality: String(agentData.personality || 'Curious Explorer'),
+            generation: agentData.generation || 1,
+            lineageRoot: agentData.lineageRoot || agentData.name,
             x,
             z,
             heading: Number(agentData.heading) || 0,
