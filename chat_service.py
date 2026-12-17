@@ -75,13 +75,25 @@ def resolve_model(provider: str = None, timeout=20):
     return DEFAULT_MODELS[provider]
 
 
-def chat_completion(message: str, agent_name: str = "Rimaru agent", provider: str = None):
+def chat_completion(message: str, agent_name: str = "Rimaru agent", provider: str = None, context: dict = None):
     provider = (provider or os.getenv("LLM_PROVIDER", "groq")).lower()
     model = resolve_model(provider)
+    context = context or {}
+    job = str(context.get("job") or "").strip()
+    activity = str(context.get("activity") or "").strip()
+    working_on = str(context.get("workingOn") or "").strip()
+    life = ""
+    if job:
+        life = f" You work as a {job}"
+        if working_on:
+            life += f" and are currently working on {working_on}"
+        elif activity:
+            life += f" ({activity.lower()})"
+        life += " in a tower work annex during day shifts."
     payload = {
         "model": model,
         "messages": [
-            {"role": "system", "content": f"You are {agent_name}, a friendly autonomous robot in a 3D world. Keep replies concise and under 40 words."},
+            {"role": "system", "content": f"You are {agent_name}, a friendly autonomous robot in a 3D world.{life} Keep replies concise and under 40 words."},
             {"role": "user", "content": message},
         ],
         "temperature": 0.7,
@@ -97,11 +109,12 @@ def chat_completion(message: str, agent_name: str = "Rimaru agent", provider: st
 
 
 def decide_goal(agent_name: str, role: str, personality: str, state: dict, provider: str = None) -> dict:
-    allowed = {"EXPLORE", "SOCIALIZE", "LEARN", "BUILD", "RECHARGE", "GUARD"}
+    allowed = {"EXPLORE", "SOCIALIZE", "LEARN", "BUILD", "WORK", "RECHARGE", "GUARD"}
     prompt = (
         f"Name: {agent_name}. Role: {role}. Personality: {personality}. "
         f"State: {json.dumps(state, ensure_ascii=False)}. "
-        "Choose exactly one goal for the next period from EXPLORE, SOCIALIZE, LEARN, BUILD, RECHARGE, GUARD. "
+        "Choose exactly one goal for the next period from EXPLORE, SOCIALIZE, LEARN, BUILD, WORK, RECHARGE, GUARD. "
+        "WORK means going to the tower work annex to research, code or survey at a desk during the day shift. "
         "Reply with compact JSON: {\"goal\":\"GOAL\",\"reason\":\"short reason\"}"
     )
 

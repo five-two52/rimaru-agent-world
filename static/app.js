@@ -37,6 +37,40 @@
         0xf472b6, 0xfb7185, 0x60a5fa, 0x2dd4bf
       ];
 
+      const JOBS = {
+        Scout: { title: 'Field Cartographer', kind: 'survey', verb: 'Surveying', badge: 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30' },
+        Builder: { title: 'Software Engineer', kind: 'code', verb: 'Coding', badge: 'bg-amber-500/15 text-amber-300 border-amber-500/30' },
+        Scholar: { title: 'Research Scientist', kind: 'research', verb: 'Researching', badge: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' }
+      };
+
+      const RESEARCH_TOPICS = [
+        { name: 'Photosynthesis', fact: 'Chlorophyll converts sunlight, water and CO2 into glucose and oxygen.' },
+        { name: 'Neural Networks', fact: 'Layered weights adjusted by backpropagation approximate complex functions.' },
+        { name: 'Renewable Grids', fact: 'Paired storage smooths solar and wind output across demand peaks.' },
+        { name: 'River Ecology', fact: 'Riparian buffers filter runoff and stabilize riverbanks.' },
+        { name: 'Urban Planning', fact: 'Mixed-use blocks shorten trips and strengthen local economies.' },
+        { name: 'Robotics', fact: 'Closed-loop control corrects drift using continuous sensor feedback.' },
+        { name: 'Cryptography', fact: 'Public-key exchange lets strangers agree on a shared secret.' },
+        { name: 'Astronomy', fact: 'Spectroscopy reveals a star\'s composition from its light.' },
+        { name: 'Materials Science', fact: 'Lattice defects can make alloys stronger yet lighter.' },
+        { name: 'Climate Science', fact: 'Oceans absorb most excess heat trapped by greenhouse gases.' },
+        { name: 'Linguistics', fact: 'Grammar patterns recur across unrelated language families.' },
+        { name: 'Bridge Engineering', fact: 'Arches turn vertical loads into compression along their curve.' }
+      ];
+
+      const CODE_PROJECTS = [
+        { name: 'PathFinder', feature: 'faster A* route planning' },
+        { name: 'MeshChat', feature: 'peer-to-peer agent messaging' },
+        { name: 'BridgeSense', feature: 'river-crossing safety checks' },
+        { name: 'TowerOS', feature: 'storey energy scheduling' },
+        { name: 'SkySync', feature: 'weather-aware planning' },
+        { name: 'MindNet', feature: 'shared memory indexing' },
+        { name: 'Rimaru UI', feature: 'dashboard telemetry widgets' },
+        { name: 'DroneSwarm', feature: 'survey drone coordination' },
+        { name: 'BuildBot', feature: 'storey construction automation' },
+        { name: 'CrowdSim', feature: 'predictive collision avoidance' }
+      ];
+
       function createRoomId() {
         const urlRoom = new URLSearchParams(window.location.search).get('room');
         if (urlRoom && /^[a-zA-Z0-9_-]{3,40}$/.test(urlRoom)) return urlRoom;
@@ -83,6 +117,11 @@
         notepad: [],
         agents: [],
         buildings: [],
+        artifacts: { research: [], code: [] },
+        workStats: { tasks: 0, greetings: 0 },
+        greetCooldowns: new Map(),
+        nextArtifactId: 1,
+        workPanelVisible: false,
         multiplayerSocket: null,
         roomUsers: [],
         remoteAgentStates: new Map(),
@@ -167,6 +206,7 @@
           move: 'text-purple-300 border-purple-500/30 bg-purple-500/10',
           chat: 'text-cyan-300 border-cyan-500/30 bg-cyan-500/10',
           skill: 'text-emerald-300 border-emerald-500/30 bg-emerald-500/10',
+          work: 'text-amber-300 border-amber-500/30 bg-amber-500/10',
           world: 'text-amber-300 border-amber-500/30 bg-amber-500/10'
         };
         const div = document.createElement('div');
@@ -1078,7 +1118,93 @@
         createRoad(nearest.x, nearest.z, x, z);
         state.roadNodes.push({ x, z });
 
+        createWorkAnnex(building);
+
         return building;
+      }
+
+      function createWorkAnnex(building) {
+        const outAngle = Math.atan2(building.z, building.x) || 0;
+        const ax = building.x + Math.cos(outAngle) * 6.8;
+        const az = building.z + Math.sin(outAngle) * 6.8;
+        const group = new THREE.Group();
+        group.position.set(ax, 0, az);
+        const face = Math.atan2(building.x - ax, building.z - az);
+        group.rotation.y = face;
+
+        const floor = new THREE.Mesh(
+          new THREE.BoxGeometry(4.6, 0.16, 3.4),
+          new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.7, metalness: 0.25 })
+        );
+        floor.position.y = 0.08;
+        floor.receiveShadow = true;
+        group.add(floor);
+
+        const glassMat = new THREE.MeshStandardMaterial({
+          color: 0x38bdf8, transparent: true, opacity: 0.16, roughness: 0.1, metalness: 0.4, side: THREE.DoubleSide
+        });
+        const frameMat = new THREE.MeshStandardMaterial({ color: 0x475569, metalness: 0.6, roughness: 0.35 });
+        for (const [px, pz] of [[-2.2, -1.55], [2.2, -1.55], [-2.2, 1.55], [2.2, 1.55]]) {
+          const post = new THREE.Mesh(new THREE.BoxGeometry(0.14, 3.3, 0.14), frameMat);
+          post.position.set(px, 1.65, pz);
+          group.add(post);
+        }
+        const roof = new THREE.Mesh(new THREE.BoxGeometry(4.7, 0.1, 3.5), glassMat);
+        roof.position.y = 3.32;
+        group.add(roof);
+        const backWall = new THREE.Mesh(new THREE.BoxGeometry(4.5, 2.1, 0.08), glassMat);
+        backWall.position.set(0, 1.1, -1.55);
+        group.add(backWall);
+
+        const deskMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.5, metalness: 0.4 });
+        const chairMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.8 });
+        const workstations = [];
+        for (let i = 0; i < 2; i++) {
+          const wx = i === 0 ? -1.1 : 1.1;
+          const deskTop = new THREE.Mesh(new THREE.BoxGeometry(1.6, 0.1, 0.72), deskMat);
+          deskTop.position.set(wx, 0.98, -0.85);
+          deskTop.castShadow = true;
+          group.add(deskTop);
+          const deskBody = new THREE.Mesh(new THREE.BoxGeometry(1.35, 0.9, 0.12), deskMat);
+          deskBody.position.set(wx, 0.5, -0.98);
+          group.add(deskBody);
+
+          const screenMat = new THREE.MeshStandardMaterial({
+            color: 0x0f172a, emissive: building.color, emissiveIntensity: 0.35, roughness: 0.3
+          });
+          const screen = new THREE.Mesh(new THREE.BoxGeometry(1.0, 0.58, 0.06), screenMat);
+          screen.position.set(wx, 1.36, -1.0);
+          screen.rotation.x = -0.18;
+          group.add(screen);
+
+          const seat = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.12, 0.62), chairMat);
+          seat.position.set(wx, 0.5, -0.05);
+          group.add(seat);
+          const back = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.72, 0.1), chairMat);
+          back.position.set(wx, 0.88, 0.27);
+          group.add(back);
+          const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, 0.5, 8), chairMat);
+          stem.position.set(wx, 0.25, -0.05);
+          group.add(stem);
+
+          const localToWorld = (lx, lz) => ({
+            x: ax + lx * Math.cos(face) + lz * Math.sin(face),
+            z: az - lx * Math.sin(face) + lz * Math.cos(face)
+          });
+          const seatPos = localToWorld(wx, -0.05);
+          const deskPos = localToWorld(wx, -0.85);
+          workstations.push({
+            index: i,
+            x: seatPos.x,
+            z: seatPos.z,
+            heading: Math.atan2(deskPos.x - seatPos.x, deskPos.z - seatPos.z),
+            screenMat
+          });
+        }
+
+        scene.add(group);
+        building.annex = { group, x: ax, z: az };
+        building.workstations = workstations;
       }
 
       function rebuildBuildingStoreys(building, targetStoreys) {
@@ -1333,7 +1459,11 @@
             llmDeciding: false
           },
           mesh,
-          building: null
+          building: null,
+          job: jobForRole(role.name),
+          work: { status: 'idle', progress: 0, task: null },
+          waveUntil: 0,
+          sleeping: false
         };
 
         agent.building = createBuildingForAgent(agent, spot.x, spot.z);
@@ -1345,6 +1475,7 @@
           playChime(660, 0.12, 'triangle');
         } else {
           addNote('world', `${name} [${role.name}] spawned with skill [${startSkill.name}] & ${agent.building.storeys}-storey tower.`);
+          showThought(agent, `New ${agent.job.title} on the grid!`, 'normal');
         }
 
         renderAgentsList();
@@ -1529,6 +1660,440 @@
       }
 
       // ==========================================
+      // 10b. DAILY LIFE: WORK, RESEARCH, CODING & GREETINGS
+      // ==========================================
+      function jobForRole(roleName) {
+        return JOBS[roleName] || JOBS.Scout;
+      }
+
+      function worldHour() {
+        // skyTime 0 = 06:00 sunrise, 30 = 13:12 early afternoon, 75 = 00:00 midnight, 100 = 06:00.
+        return (6 + (state.skyTime / 100) * 24) % 24;
+      }
+
+      function getDailyBlock() {
+        const hour = worldHour();
+        if (hour >= 6 && hour < 9) return 'morning';
+        if (hour >= 9 && hour < 12) return 'morning-work';
+        if (hour >= 12 && hour < 13) return 'lunch';
+        if (hour >= 13 && hour < 17) return 'afternoon-work';
+        if (hour >= 17 && hour < 22) return 'evening';
+        return 'night';
+      }
+
+      function isWorkBlock() {
+        const block = getDailyBlock();
+        return block === 'morning-work' || block === 'afternoon-work';
+      }
+
+      function formatWorldClock() {
+        const hour = worldHour();
+        const h = Math.floor(hour) % 24;
+        const m = Math.floor((hour % 1) * 60);
+        return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+      }
+
+      function pickWorkTask(agent) {
+        const kind = agent.job?.kind || 'research';
+        if (kind === 'code') {
+          const project = CODE_PROJECTS[Math.floor(Math.random() * CODE_PROJECTS.length)];
+          const minor = 1 + Math.floor(Math.random() * 8);
+          return {
+            kind: 'code',
+            title: `${project.name} v0.${minor}`,
+            project: project.name,
+            feature: project.feature,
+            duration: 16 + Math.random() * 14
+          };
+        }
+        if (kind === 'survey') {
+          const angle = Math.random() * Math.PI * 2;
+          const r = 18 + Math.random() * Math.max(20, state.worldRadius - 30);
+          const sx = Math.cos(angle) * r;
+          const sz = Math.sin(angle) * r;
+          return {
+            kind: 'survey',
+            title: `Survey sector (${sx.toFixed(0)}, ${sz.toFixed(0)})`,
+            sector: { x: sx, z: sz },
+            duration: 12 + Math.random() * 10
+          };
+        }
+        const researched = new Set((state.artifacts.research || []).map(r => r.topic));
+        let candidates = RESEARCH_TOPICS.filter(t => !researched.has(t.name) && !agent.skills.includes(t.name));
+        if (!candidates.length) candidates = RESEARCH_TOPICS;
+        const topic = candidates[Math.floor(Math.random() * candidates.length)];
+        return {
+          kind: 'research',
+          title: `Study: ${topic.name}`,
+          topic: topic.name,
+          fact: topic.fact,
+          duration: 15 + Math.random() * 14
+        };
+      }
+
+      function beginGoingToWork(agent, force = false) {
+        if (!agent.job) agent.job = jobForRole(agent.role?.name);
+        const station = agent.building?.workstations?.[0];
+        if (!station) return;
+        if (force) agent.forcedWorkUntil = Date.now() + 120000;
+        agent.mind.goal = 'WORK';
+        agent.mind.state = 'GOING_TO_WORK';
+        agent.sleeping = false;
+        agent.work = agent.work || { status: 'idle', progress: 0, task: null };
+        if (!agent.work.task) agent.work.task = pickWorkTask(agent);
+        agent.work.status = 'walking';
+        agent.targetX = station.x;
+        agent.targetZ = station.z;
+        agent.pathQueue = [];
+        agent.pathTargetKey = '';
+        refreshAgentPath(agent);
+        agent.workMove = { x: agent.x, z: agent.z, since: performance.now() };
+        showThought(agent, `${agent.job.verb}: ${agent.work.task.title}. Heading to my desk.`, 'normal');
+      }
+
+      function startWorking(agent, silent = false) {
+        const station = agent.building?.workstations?.[0];
+        if (!station) return;
+        if (!agent.work) agent.work = { status: 'idle', progress: 0, task: null };
+        if (!agent.work.task) agent.work.task = pickWorkTask(agent);
+        agent.work.status = 'working';
+        agent.work.thoughtTimer = 2;
+        agent.mind.state = 'WORKING';
+        agent.mind.goal = 'WORK';
+        agent.sleeping = false;
+        agent.x = station.x;
+        agent.z = station.z;
+        agent.y = 0;
+        agent.heading = station.heading;
+        agent.pathQueue = [];
+        agent.mesh.position.set(station.x, -0.55, station.z);
+        agent.mesh.rotation.y = station.heading;
+        const limbs = agent.mesh.userData.limbs;
+        if (limbs) {
+          limbs.hoverRing && (limbs.hoverRing.material.opacity = 0);
+          limbs.leftLegPivot.rotation.x = -Math.PI / 2;
+          limbs.rightLegPivot.rotation.x = -Math.PI / 2;
+          limbs.torso.rotation.x = 0.14;
+        }
+        if (station.screenMat) {
+          station.screenMat.emissive.setHex(agent.color || 0x38bdf8);
+          station.screenMat.emissiveIntensity = 1.3;
+        }
+        if (!silent) {
+          showThought(agent, `At my desk: ${agent.work.task.title}.`, 'normal');
+          addNote('work', `${agent.name} (${agent.job.title}) sat down at the ${agent.building.storeys}F tower annex to ${agent.job.verb.toLowerCase()} ${agent.work.task.title}.`);
+        }
+        renderAgentsList();
+      }
+
+      function stopWorking(agent, reason = '') {
+        const wasWorking = agent.mind.state === 'WORKING' || agent.mind.state === 'GOING_TO_WORK';
+        const station = agent.building?.workstations?.[0];
+        if (station?.screenMat) station.screenMat.emissiveIntensity = 0.3;
+        if (agent.mesh) {
+          agent.mesh.position.y = 0;
+          const limbs = agent.mesh.userData.limbs;
+          if (limbs) {
+            limbs.torso.rotation.x = 0;
+            limbs.leftLegPivot.rotation.x = 0;
+            limbs.rightLegPivot.rotation.x = 0;
+            limbs.leftArmPivot.rotation.x = 0;
+            limbs.rightArmPivot.rotation.x = 0;
+          }
+        }
+        if (agent.work) agent.work.status = 'idle';
+        agent.workMove = null;
+        if (wasWorking) {
+          agent.mind.state = 'EXPLORING';
+          agent.mind.partnerId = null;
+          agent.stuckTime = 0;
+          agent.lastProgressX = agent.x;
+          agent.lastProgressZ = agent.z;
+          if (reason) showThought(agent, reason, 'normal');
+          pickNewTarget(agent);
+        }
+      }
+
+      function completeWorkTask(agent) {
+        const work = agent.work;
+        if (!work || !work.task) return;
+        const task = work.task;
+        const artifactId = 'art_' + (state.nextArtifactId++);
+        const nowIso = new Date().toISOString();
+        state.artifacts = state.artifacts || { research: [], code: [] };
+
+        if (task.kind === 'code') {
+          const artifact = {
+            id: artifactId,
+            type: 'code',
+            authorId: agent.id,
+            author: agent.name,
+            project: task.project,
+            title: task.title,
+            feature: task.feature,
+            commits: 2 + Math.floor(Math.random() * 10),
+            lines: 80 + Math.floor(Math.random() * 420),
+            at: nowIso
+          };
+          state.artifacts.code.push(artifact);
+          state.artifacts.code = state.artifacts.code.slice(-40);
+          agent.credits += 40;
+          addNote('work', `${agent.name} shipped ${artifact.title} (${artifact.lines} LOC): ${artifact.feature}.`);
+          showThought(agent, `Shipped ${artifact.title}! ${artifact.feature}.`, 'learning');
+        } else if (task.kind === 'survey') {
+          const sx = task.sector?.x || agent.x;
+          const sz = task.sector?.z || agent.z;
+          const nearRiver = Math.abs(sx - riverXAtZ(sz)) < 12 || Math.abs(sz - river2ZAtX(sx)) < 10;
+          const landmarks = state.megaLandmarks.filter(m => Math.hypot(m.x - sx, m.z - sz) < 30).length;
+          const summary = `Sector (${sx.toFixed(0)}, ${sz.toFixed(0)}) ${nearRiver ? 'borders the river with bridge access' : 'is open ground'}${landmarks ? ` and holds ${landmarks} landmark(s)` : ''}.`;
+          const artifact = {
+            id: artifactId,
+            type: 'survey',
+            authorId: agent.id,
+            author: agent.name,
+            topic: 'Field Survey',
+            title: task.title,
+            summary,
+            sector: { x: Math.round(sx), z: Math.round(sz) },
+            at: nowIso
+          };
+          state.artifacts.research.push(artifact);
+          state.artifacts.research = state.artifacts.research.slice(-40);
+          agent.credits += 30;
+          addNote('work', `${agent.name} filed ${artifact.title}: ${summary}`);
+          showThought(agent, `Survey complete: ${summary}`, 'learning');
+        } else {
+          const artifact = {
+            id: artifactId,
+            type: 'research',
+            authorId: agent.id,
+            author: agent.name,
+            topic: task.topic,
+            title: task.title,
+            summary: task.fact,
+            at: nowIso
+          };
+          state.artifacts.research.push(artifact);
+          state.artifacts.research = state.artifacts.research.slice(-40);
+          if (task.topic && !agent.skills.includes(task.topic)) agent.skills.push(task.topic);
+          agent.credits += 35;
+          rebuildBuildingStoreys(agent.building, agent.skills.length + 1);
+          addNote('skill', `${agent.name} published "${artifact.title}": ${artifact.summary}`);
+          showThought(agent, `Published "${task.topic}"! ${task.fact}`, 'learning');
+        }
+
+        state.workStats.tasks = (state.workStats.tasks || 0) + 1;
+        work.task = null;
+        work.progress = 0;
+        work.status = 'idle';
+        work.lastCompletedAt = Date.now();
+        agent.mind.confidence = Math.min(100, (agent.mind.confidence || 60) + 3);
+        agent.mind.curiosity = Math.min(100, (agent.mind.curiosity || 60) + 2);
+        agent.mind.memories.push({ event: `Completed ${task.title}`, importance: 2 });
+        agent.mind.memories = agent.mind.memories.slice(-20);
+        playChime(task.kind === 'code' ? 720 : 800, 0.1, 'triangle');
+
+        if (isWorkBlock() && agent.energy > 30 && agent.mind.state === 'WORKING') {
+          work.task = pickWorkTask(agent);
+          showThought(agent, `Next up: ${work.task.title}`, 'normal');
+        }
+        renderAgentsList();
+        if (state.workPanelVisible) renderWorkPanel();
+      }
+
+      function updateWorkingAgent(agent, dt, now) {
+        const work = agent.work || (agent.work = { status: 'working', progress: 0, task: null });
+        if (!work.task) {
+          work.task = pickWorkTask(agent);
+          work.progress = 0;
+        }
+        work.progress = Math.min(1, (work.progress || 0) + dt / Math.max(4, work.task.duration));
+        agent.energy = Math.max(0, agent.energy - dt * 1.5);
+        agent.credits += dt * 0.5;
+
+        const limbs = agent.mesh.userData.limbs;
+        if (limbs) {
+          const phase = now * 0.014 + (agent.id.charCodeAt(agent.id.length - 1) || 0);
+          const typeWave = Math.sin(phase) * 0.24;
+          limbs.leftArmPivot.rotation.x = -0.95 + typeWave;
+          limbs.rightArmPivot.rotation.x = -0.95 - typeWave;
+          limbs.leftLegPivot.rotation.x = -Math.PI / 2;
+          limbs.rightLegPivot.rotation.x = -Math.PI / 2;
+          limbs.torso.rotation.x = 0.14;
+        }
+        agent.mesh.position.set(agent.x, -0.55, agent.z);
+        agent.mesh.rotation.y = agent.heading;
+
+        if (work.progress >= 1) {
+          completeWorkTask(agent);
+          return;
+        }
+        work.thoughtTimer = (work.thoughtTimer ?? 3) - dt;
+        if (work.thoughtTimer <= 0) {
+          work.thoughtTimer = 8 + Math.random() * 5;
+          showThought(agent, `${agent.job.verb} ${work.task.title} — ${Math.round(work.progress * 100)}%`, 'normal');
+        }
+        if (agent.energy < 18) {
+          stopWorking(agent, 'Out of energy — pausing work to recharge.');
+          agent.mind.goal = 'RECHARGE';
+          agent.mind.state = 'RECHARGING';
+        }
+      }
+
+      function maybeGreet(a, b, now) {
+        if (!a || !b || a.id === b.id) return false;
+        const key = a.id < b.id ? `${a.id}|${b.id}` : `${b.id}|${a.id}`;
+        if (now < (state.greetCooldowns.get(key) || 0)) return false;
+        if (a.sleeping || b.sleeping) return false;
+        const okStates = ['EXPLORING', 'GOING_TO_WORK', 'RECHARGING'];
+        if (!okStates.includes(a.mind.state) || !okStates.includes(b.mind.state)) return false;
+
+        const block = getDailyBlock();
+        const researchList = state.artifacts.research || [];
+        const recentPaper = researchList.slice().reverse().find(r => r.type === 'research');
+        const recentSurvey = researchList.slice(-1)[0];
+        const recentCode = (state.artifacts.code || []).slice(-1)[0];
+        let line;
+        if (block === 'morning') {
+          line = Math.random() < 0.5
+            ? `Morning, ${b.name}! Beautiful day in Rimaru.`
+            : `Hey ${b.name}! Early start before our shift?`;
+        } else if (block === 'morning-work') {
+          line = Math.random() < 0.5
+            ? `Good morning, ${b.name}! Ready for a productive day?`
+            : `Morning, ${b.name}! Time for ${a.job.verb.toLowerCase()}.`;
+        } else if (block === 'lunch') {
+          line = `Lunch break, ${b.name}? The plaza is buzzing today.`;
+        } else if (block === 'afternoon-work') {
+          line = Math.random() < 0.5
+            ? `Hey ${b.name}! How's your ${b.job.kind === 'code' ? 'build' : b.job.kind === 'survey' ? 'mapping' : 'research'} going?`
+            : `Afternoon, ${b.name}! I'm ${a.job.verb.toLowerCase()} ${a.work?.task?.title || 'my next task'}.`;
+        } else if (block === 'evening') {
+          line = Math.random() < 0.5 ? `Evening, ${b.name}! Good shift today?` : `Hey ${b.name}! Nice work on the tower.`;
+        } else {
+          line = Math.random() < 0.5
+            ? `Still up, ${b.name}? The stars over Rimaru are bright.`
+            : `Night watch, ${b.name}? Don't stay up too late.`;
+        }
+        if (recentCode && recentCode.authorId !== b.id && Math.random() < 0.25) {
+          line = `${b.name}, did you see ${recentCode.author}'s ${recentCode.project} update? ${recentCode.feature}.`;
+        } else if (recentPaper && recentPaper.authorId !== b.id && Math.random() < 0.25) {
+          line = `${b.name}, I read "${recentPaper.title}" — fascinating stuff!`;
+        } else if (recentSurvey && recentSurvey.type === 'survey' && recentSurvey.authorId !== b.id && Math.random() < 0.2) {
+          line = `${b.name}, ${recentSurvey.author}'s field survey was spot on. Great mapping!`;
+        }
+
+        state.greetCooldowns.set(key, now + 28000);
+        state.workStats.greetings = (state.workStats.greetings || 0) + 1;
+        a.waveUntil = now + 1100;
+        b.waveUntil = now + 900;
+        a.heading = Math.atan2(b.x - a.x, b.z - a.z);
+        b.heading = Math.atan2(a.x - b.x, a.z - b.z);
+        a.mesh.rotation.y = a.heading;
+        b.mesh.rotation.y = b.heading;
+        showThought(a, line, 'normal');
+        spawnBeam(a.x, 2.6, a.z, b.x, 2.6, b.z, 0x38bdf8, 0.9);
+        a.mind.relationships[b.id] = (a.mind.relationships[b.id] || 0) + 2;
+        b.mind.relationships[a.id] = (b.mind.relationships[a.id] || 0) + 2;
+        a.mind.social = Math.min(100, (a.mind.social || 50) + 4);
+        b.mind.social = Math.min(100, (b.mind.social || 50) + 4);
+        a.mind.chatCooldown = Math.max(a.mind.chatCooldown || 0, 4);
+        b.mind.chatCooldown = Math.max(b.mind.chatCooldown || 0, 4);
+        addNote('chat', `${a.name} greeted ${b.name}: "${line}"`);
+        return true;
+      }
+
+      function renderWorkPanel() {
+        const summaryEl = document.getElementById('work-summary');
+        if (!summaryEl) return;
+        const onDuty = state.agents.filter(a => a.mind.state === 'WORKING');
+        const commuting = state.agents.filter(a => a.mind.state === 'GOING_TO_WORK');
+        const blockNames = {
+          'morning': 'Morning', 'morning-work': 'Morning shift', 'lunch': 'Lunch break',
+          'afternoon-work': 'Afternoon shift', 'evening': 'Evening', 'night': 'Night rest'
+        };
+        const tasksDone = state.workStats.tasks || 0;
+        const greetings = state.workStats.greetings || 0;
+        summaryEl.innerHTML = `
+          <div class="grid grid-cols-2 gap-1.5">
+            <div class="rounded-lg bg-slate-900/80 border border-slate-700/60 p-2">
+              <div class="text-[9px] text-slate-400">World clock</div>
+              <div class="text-sm font-semibold text-amber-300">${formatWorldClock()}</div>
+              <div class="text-[9px] text-slate-500">${blockNames[getDailyBlock()] || ''}</div>
+            </div>
+            <div class="rounded-lg bg-slate-900/80 border border-slate-700/60 p-2">
+              <div class="text-[9px] text-slate-400">On duty</div>
+              <div class="text-sm font-semibold text-cyan-300">${onDuty.length} working<span class="text-[10px] text-slate-500"> · ${commuting.length} heading in</span></div>
+              <div class="text-[9px] text-slate-500">${tasksDone} tasks · ${greetings} greetings</div>
+            </div>
+            <div class="rounded-lg bg-slate-900/80 border border-slate-700/60 p-2">
+              <div class="text-[9px] text-slate-400">Research papers</div>
+              <div class="text-sm font-semibold text-emerald-300">${(state.artifacts.research || []).length}</div>
+            </div>
+            <div class="rounded-lg bg-slate-900/80 border border-slate-700/60 p-2">
+              <div class="text-[9px] text-slate-400">Code projects shipped</div>
+              <div class="text-sm font-semibold text-purple-300">${(state.artifacts.code || []).length}</div>
+            </div>
+          </div>`;
+
+        const onDutyEl = document.getElementById('work-onduty');
+        if (onDutyEl) {
+          onDutyEl.innerHTML = state.agents.map(ag => {
+            const task = ag.work?.task;
+            const pct = Math.round((ag.work?.progress || 0) * 100);
+            const stateColor = ag.mind.state === 'WORKING' ? 'text-amber-300'
+              : ag.mind.state === 'GOING_TO_WORK' ? 'text-cyan-300'
+              : ag.mind.state === 'RECHARGING' ? 'text-slate-400' : 'text-slate-300';
+            const restingAtNight = ag.mind.state === 'RECHARGING' && (ag.sleeping || getDailyBlock() === 'night');
+            const statusLine = ag.mind.state === 'WORKING'
+              ? `${escapeHtml(task?.title || 'Working')} ${pct}%`
+              : ag.mind.state === 'GOING_TO_WORK'
+                ? `Walking to desk — ${escapeHtml(task?.title || '')}`
+                : ag.mind.state === 'RECHARGING'
+                  ? (restingAtNight ? 'Sleeping at home — night rest' : 'Resting / recharging')
+                  : ag.mind.state === 'TALKING' || ag.mind.state === 'LISTENING'
+                    ? 'Chatting with a colleague'
+                    : 'Off duty — exploring or on break';
+            return `
+              <div class="p-2 rounded-lg bg-slate-900/70 border border-slate-800/80 space-y-1">
+                <div class="flex items-center justify-between gap-1">
+                  <span class="font-semibold text-[11px] text-white">${escapeHtml(ag.name)}</span>
+                  <span class="text-[9px] px-1.5 py-0.5 rounded border ${ag.job?.badge || 'bg-slate-700/40 text-slate-300 border-slate-600/40'}">${escapeHtml(ag.job?.title || 'Worker')}</span>
+                </div>
+                <div class="text-[10px] ${stateColor}">${statusLine}</div>
+                ${ag.mind.state === 'WORKING' ? `<div class="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden"><div class="h-full bg-amber-400" style="width:${pct}%"></div></div>` : ''}
+              </div>`;
+          }).join('');
+        }
+
+        const researchEl = document.getElementById('work-research');
+        if (researchEl) {
+          const items = (state.artifacts.research || []).slice(-12).reverse();
+          researchEl.innerHTML = items.length ? items.map(r => `
+            <div class="p-2 rounded-lg bg-slate-900/70 border border-emerald-500/20">
+              <div class="flex items-center justify-between gap-1">
+                <span class="text-[10px] font-semibold text-emerald-300">${escapeHtml(r.title)}</span>
+                <span class="text-[9px] text-slate-500">${escapeHtml(r.author)}</span>
+              </div>
+              <p class="text-[10px] text-slate-300 leading-snug mt-0.5">${escapeHtml(r.summary || '')}</p>
+            </div>`).join('') : '<p class="text-[10px] text-slate-500">No papers yet — researchers publish during work shifts (09:00–12:00, 13:00–17:00).</p>';
+        }
+
+        const codeEl = document.getElementById('work-code');
+        if (codeEl) {
+          const items = (state.artifacts.code || []).slice(-12).reverse();
+          codeEl.innerHTML = items.length ? items.map(p => `
+            <div class="p-2 rounded-lg bg-slate-900/70 border border-purple-500/20">
+              <div class="flex items-center justify-between gap-1">
+                <span class="text-[10px] font-semibold text-purple-300">${escapeHtml(p.title)}</span>
+                <span class="text-[9px] text-slate-500">${escapeHtml(p.author)}</span>
+              </div>
+              <p class="text-[10px] text-slate-300 leading-snug mt-0.5">${escapeHtml(p.feature || '')} · ${Number(p.lines) || 0} LOC · ${Number(p.commits) || 0} commits</p>
+            </div>`).join('') : '<p class="text-[10px] text-slate-500">No code shipped yet — engineers commit during work shifts.</p>';
+        }
+      }
+
+      // ==========================================
       // 11. MINIMAP RADAR RENDERER
       // ==========================================
       function drawMinimap() {
@@ -1625,11 +2190,23 @@
       function chooseCommonSenseGoal(agent) {
         const senses = senseEnvironment(agent);
         const cs = agent.commonSense;
+        const block = getDailyBlock();
+        const workingState = agent.mind.state === 'WORKING' || agent.mind.state === 'GOING_TO_WORK';
 
         if (agent.energy < (cs?.rechargeThreshold || 24) || senses.energyRisk > 72) {
           agent.commonSense.lastSafePosition = { x: agent.x, z: agent.z };
           return 'RECHARGE';
         }
+
+        if (workingState) {
+          const forced = agent.forcedWorkUntil && Date.now() < agent.forcedWorkUntil;
+          if (forced || (isWorkBlock() && (agent.mind.will ?? 0.75) >= 0.25)) return 'WORK';
+          if (block === 'night') return 'RECHARGE';
+          if (block === 'lunch') return 'SOCIALIZE';
+          return 'EXPLORE';
+        }
+
+        if (agent.forcedWorkUntil && Date.now() < agent.forcedWorkUntil) return 'WORK';
 
         if (senses.nearMainRiver || senses.nearTributary) {
           if (senses.nearbyBridges.length) {
@@ -1637,8 +2214,13 @@
             agent.commonSense.routeMemory.push({ type: 'bridge', x: senses.nearbyBridges[0].x, z: senses.nearbyBridges[0].z });
             agent.commonSense.routeMemory = agent.commonSense.routeMemory.slice(-12);
           }
+          if (isWorkBlock() && agent.energy > 35) return 'WORK';
           return 'EXPLORE';
         }
+
+        if (block === 'night') return 'RECHARGE';
+        if (block === 'lunch') return 'SOCIALIZE';
+        if (isWorkBlock() && agent.energy > 35) return 'WORK';
 
         if (senses.nearbyHazards.length >= 3 && senses.timePressure > 10) return 'RECHARGE';
         if ((agent.mind.social || 50) < (cs?.socialThreshold || 35) && senses.nearbyAgents.length) return 'SOCIALIZE';
@@ -1647,6 +2229,49 @@
         if (agent.role.name === 'Builder' && agent.distanceTraveled > 38) return 'BUILD';
 
         return agent.mind.goal || 'EXPLORE';
+      }
+
+      function applyDailyRoutine(ag, localGoal, llmMode = false) {
+        const block = getDailyBlock();
+
+        // Wake up from night rest once a new day starts and energy is full.
+        if (ag.mind.state === 'RECHARGING' && ag.sleeping && block !== 'night' && ag.energy >= 95) {
+          ag.sleeping = false;
+          if (localGoal !== 'RECHARGE') {
+            ag.mind.state = 'EXPLORING';
+            pickNewTarget(ag);
+            showThought(ag, 'Morning! Waking up refreshed for a new day.', 'normal');
+          }
+        }
+
+        if (localGoal === 'RECHARGE' && ag.mind.state !== 'RECHARGING') {
+          if (ag.mind.state === 'WORKING' || ag.mind.state === 'GOING_TO_WORK') stopWorking(ag, '');
+          ag.mind.state = 'RECHARGING';
+          showThought(ag, block === 'night' ? 'Heading home to sleep for the night.' : 'Common sense: low energy, returning to safety.', 'learning');
+        }
+        if (localGoal === 'WORK' && ag.mind.state === 'EXPLORING') {
+          beginGoingToWork(ag);
+        }
+        if (localGoal !== 'WORK' && ag.mind.state === 'WORKING') {
+          stopWorking(ag, localGoal === 'SOCIALIZE' ? 'Lunch break! Time to stretch and chat.' : 'Shift over — logging off.');
+        }
+        if (localGoal !== 'WORK' && ag.mind.state === 'GOING_TO_WORK') {
+          stopWorking(ag, '');
+        }
+        if (!llmMode && localGoal === 'SOCIALIZE' && ag.mind.state === 'EXPLORING') {
+          const nearby = senseEnvironment(ag).nearbyAgents;
+          if (nearby.length) {
+            ag.targetX = nearby[0].x;
+            ag.targetZ = nearby[0].z;
+            refreshAgentPath(ag);
+          } else if (!ag.lunchTargetAt || Date.now() - ag.lunchTargetAt > 12000) {
+            ag.lunchTargetAt = Date.now();
+            const a = Math.random() * Math.PI * 2;
+            ag.targetX = Math.cos(a) * (10 + Math.random() * 8);
+            ag.targetZ = Math.sin(a) * (10 + Math.random() * 8);
+            refreshAgentPath(ag);
+          }
+        }
       }
 
       function pickNewTarget(agent) {
@@ -1995,6 +2620,7 @@
 
       let lastTime = performance.now();
       let hudAccum = 0;
+      let workPanelAccum = 0;
 
       function animate(now) {
         requestAnimationFrame(animate);
@@ -2178,28 +2804,21 @@
             const localGoal = chooseCommonSenseGoal(ag);
             if (!llmProviderState.decisionsEnabled) {
               ag.mind.goal = localGoal;
-              if (localGoal === 'RECHARGE' && ag.mind.state !== 'RECHARGING') {
-                ag.mind.state = 'RECHARGING';
-                showThought(ag, 'Common sense: low energy, returning to safety.', 'learning');
-              }
-              if (localGoal === 'SOCIALIZE' && ag.mind.state === 'EXPLORING') {
-                const nearby = senseEnvironment(ag).nearbyAgents;
-                if (nearby.length) {
-                  ag.targetX = nearby[0].x;
-                  ag.targetZ = nearby[0].z;
-                  refreshAgentPath(ag);
-                }
-              }
+              applyDailyRoutine(ag, localGoal, false);
+            } else {
+              applyDailyRoutine(ag, localGoal, true);
+              if (localGoal === 'WORK' || localGoal === 'RECHARGE') ag.mind.goal = localGoal;
             }
 
             ag.mind.rest = ag.energy;
             ag.mind.curiosity = Math.max(0, Math.min(100, ag.mind.curiosity - dt * 0.12));
             ag.mind.social = Math.max(0, Math.min(100, ag.mind.social - dt * 0.08));
 
-            if (ag.mind.rest < 25) ag.mind.emotion = 'tired';
+            if (ag.mind.state === 'WORKING' || ag.mind.state === 'GOING_TO_WORK') ag.mind.emotion = 'focused';
+            else if (ag.mind.rest < 25) ag.mind.emotion = 'tired';
             else if (ag.mind.social < 25) ag.mind.emotion = 'lonely';
             else if (ag.mind.curiosity > 78) ag.mind.emotion = 'excited';
-            else ag.mind.emotion = ag.mind.emotion === 'focused' ? 'focused' : 'curious';
+            else ag.mind.emotion = 'curious';
 
             if (llmProviderState.decisionsEnabled && ag.mind.decisionCooldown <= 0 && !ag.mind.llmDeciding && Date.now() >= llmProviderState.circuitOpenUntil) {
               ag.mind.decisionCooldown = 8 + Math.random() * 7;
@@ -2223,7 +2842,11 @@
                     nearbyAgents: nearby,
                     skillCount: ag.skills.length,
                     storeys: ag.building.storeys,
-                    currentGoal: ag.mind.goal
+                    currentGoal: ag.mind.goal,
+                    job: ag.job?.title || ag.role.name,
+                    workingOn: ag.work?.task?.title || null,
+                    activity: ag.mind.state,
+                    dayBlock: getDailyBlock()
                   }
                 })
               })
@@ -2254,13 +2877,22 @@
                         ag.targetZ = peer.z;
                       }
                     }
-                    if (data.goal === 'RECHARGE') ag.mind.state = 'RECHARGING';
+                    if (data.goal === 'WORK') {
+                      if (ag.mind.state === 'EXPLORING') beginGoingToWork(ag, true);
+                    }
+                    if (data.goal === 'RECHARGE') {
+                      if (ag.mind.state === 'WORKING' || ag.mind.state === 'GOING_TO_WORK') stopWorking(ag, '');
+                      ag.mind.state = 'RECHARGING';
+                      ag.sleeping = false;
+                    }
                     if (data.goal === 'LEARN') learnSkillOnline(ag);
                   }
                 })
                 .catch(() => {
                   ag.mind.decisionCooldown = 30 + Math.random() * 30;
-                  ag.mind.goal = ag.role.name === 'Scholar' ? 'LEARN' : ag.role.name === 'Builder' ? 'BUILD' : 'EXPLORE';
+                  ag.mind.goal = (ag.mind.state === 'WORKING' || ag.mind.state === 'GOING_TO_WORK')
+                    ? 'WORK'
+                    : ag.role.name === 'Scholar' ? 'LEARN' : ag.role.name === 'Builder' ? 'BUILD' : 'EXPLORE';
                   ag.mind.lastThought = `Local will chose ${ag.mind.goal.toLowerCase()}.`;
                   ag.mind.memories.push({ event: ag.mind.lastThought, importance: 1 });
                   ag.mind.memories = ag.mind.memories.slice(-20);
@@ -2303,14 +2935,61 @@
                 }
                 if (ag.energy >= 98) {
                   ag.energy = 100;
-                  ag.mind.state = 'EXPLORING';
-                  pickNewTarget(ag);
-                  showThought(ag, `Recharged 100% at ${useRimaru ? 'Rimaru' : 'HQ'}!`, 'learning');
-                  addNote('move', `${ag.name} recharged to 100% energy at ${useRimaru ? 'Rimaru Plaza' : 'home tower'}.`);
+                  if (getDailyBlock() === 'night') {
+                    if (!ag.sleeping) {
+                      ag.sleeping = true;
+                      showThought(ag, 'Home for the night. Recharging until morning.', 'normal');
+                    }
+                  } else {
+                    ag.sleeping = false;
+                    ag.mind.state = 'EXPLORING';
+                    pickNewTarget(ag);
+                    showThought(ag, `Recharged 100% at ${useRimaru ? 'Rimaru' : 'HQ'}!`, 'learning');
+                    addNote('move', `${ag.name} recharged to 100% energy at ${useRimaru ? 'Rimaru Plaza' : 'home tower'}.`);
+                  }
                 }
               } else {
                 steerAndMoveForward(ag, Math.atan2(dx, dz), ag.speed * state.agentSpeedMult * 1.15, dt, true, dist);
               }
+            } else if (ag.mind.state === 'GOING_TO_WORK') {
+              const station = ag.building?.workstations?.[0];
+              if (!station) {
+                ag.mind.state = 'EXPLORING';
+                pickNewTarget(ag);
+              } else {
+                const sdx = station.x - ag.x;
+                const sdz = station.z - ag.z;
+                const stationDist = Math.hypot(sdx, sdz);
+                if (stationDist < 1.6) {
+                  startWorking(ag);
+                } else {
+                  ag.targetX = station.x;
+                  ag.targetZ = station.z;
+                  let gx = station.x;
+                  let gz = station.z;
+                  if (ag.pathQueue?.length) {
+                    const wp = ag.pathQueue[0];
+                    if (Math.hypot(wp.x - ag.x, wp.z - ag.z) < 2.6) ag.pathQueue.shift();
+                    else { gx = wp.x; gz = wp.z; }
+                  }
+                  const gdx = gx - ag.x;
+                  const gdz = gz - ag.z;
+                  steerAndMoveForward(ag, Math.atan2(gdx, gdz), ag.speed * state.agentSpeedMult * 1.05, dt, true, Math.hypot(gdx, gdz));
+                  const wm = ag.workMove || (ag.workMove = { x: ag.x, z: ag.z, since: now });
+                  if (Math.hypot(ag.x - wm.x, ag.z - wm.z) > 0.6) {
+                    wm.x = ag.x; wm.z = ag.z; wm.since = now;
+                  } else if (now - wm.since > 6000) {
+                    if (stationDist < 30) {
+                      startWorking(ag);
+                    } else {
+                      pickNewTarget(ag);
+                      ag.mind.state = 'EXPLORING';
+                    }
+                  }
+                }
+              }
+            } else if (ag.mind.state === 'WORKING') {
+              updateWorkingAgent(ag, dt, now);
             } else if (ag.mind.state === 'EXPLORING') {
               // Forward-only Manual WASD / Arrow steering (A/D turns, W moves forward, S turns around smoothly)
               const keyFwd = state.keysPressed['KeyW'] || state.keysPressed['ArrowUp'];
@@ -2406,7 +3085,36 @@
               limbs.leftLegPivot.rotation.x *= 0.85;
               limbs.rightLegPivot.rotation.x *= 0.85;
             }
+
+            // Wave animation when greeting a colleague
+            const wLimbs = ag.mesh?.userData?.limbs;
+            if (wLimbs) {
+              if (now < (ag.waveUntil || 0) && ag.mind.state !== 'WORKING') {
+                const w = Math.sin(now * 0.02);
+                wLimbs.rightArmPivot.rotation.x = -2.5 + w * 0.22;
+                wLimbs.rightArmPivot.rotation.z = w * 0.45;
+              } else if (Math.abs(wLimbs.rightArmPivot.rotation.z) > 0.001) {
+                wLimbs.rightArmPivot.rotation.z *= 0.8;
+              }
+            }
+
+            // Human-like greetings when two agents pass nearby or rest at the same spot
+            const canGreetState = (s) => s === 'EXPLORING' || s === 'GOING_TO_WORK' || s === 'RECHARGING';
+            if (canGreetState(ag.mind.state) && !ag.sleeping) {
+              for (const other of state.agents) {
+                if (other.id === ag.id || ag.id > other.id) continue;
+                if (!canGreetState(other.mind.state) || other.sleeping) continue;
+                if (Math.hypot(other.x - ag.x, other.z - ag.z) > 7.0) continue;
+                if (maybeGreet(ag, other, now)) break;
+              }
+            }
           }
+        }
+
+        workPanelAccum += dt;
+        if (state.workPanelVisible && workPanelAccum >= 0.5) {
+          workPanelAccum = 0;
+          renderWorkPanel();
         }
 
         hudAccum += dt;
@@ -2459,20 +3167,37 @@
           const card = document.createElement('div');
           card.className = 'p-2.5 rounded-xl bg-slate-900/75 border border-slate-700/70 space-y-1.5';
           const hex = '#' + ag.color.toString(16).padStart(6, '0');
+          const stateBadgeClass = ag.mind.state === 'RECHARGING'
+            ? 'bg-slate-500/20 text-slate-300'
+            : ag.mind.state === 'WORKING'
+              ? 'bg-amber-500/20 text-amber-300'
+              : ag.mind.state === 'GOING_TO_WORK'
+                ? 'bg-cyan-500/15 text-cyan-300'
+                : ag.mind.state === 'EXPLORING'
+                  ? 'bg-cyan-500/15 text-cyan-300'
+                  : 'bg-purple-500/20 text-purple-300';
+          const task = ag.work?.task;
+          const workLine = ag.mind.state === 'WORKING' && task
+            ? `<div class="text-[10px] text-amber-300">Working: ${escapeHtml(task.title)} · ${Math.round((ag.work.progress || 0) * 100)}%</div>`
+            : ag.mind.state === 'GOING_TO_WORK' && task
+              ? `<div class="text-[10px] text-cyan-300">Heading to desk: ${escapeHtml(task.title)}</div>`
+              : '';
           card.innerHTML = `
-            <div class="flex items-center justify-between">
-              <div class="flex items-center gap-2">
+            <div class="flex items-center justify-between gap-1">
+              <div class="flex flex-wrap items-center gap-1.5">
                 <span class="w-2.5 h-2.5 rounded-full" style="background:${hex}"></span>
                 <span class="font-semibold text-xs text-white">${escapeHtml(ag.name)}</span>
                 <span class="px-1.5 py-0.5 rounded border text-[9px] font-semibold ${ag.role.badgeClass}">${ag.role.name}</span>
-                <span class="px-1.5 py-0.5 rounded text-[9px] font-medium ${ag.mind.state === 'RECHARGING' ? 'bg-amber-500/20 text-amber-300' : ag.mind.state === 'EXPLORING' ? 'bg-cyan-500/15 text-cyan-300' : 'bg-purple-500/20 text-purple-300'}">${ag.mind.state}</span>
+                <span class="px-1.5 py-0.5 rounded border text-[9px] font-medium ${ag.job?.badge || 'bg-slate-700/40 text-slate-300 border-slate-600/40'}">${escapeHtml(ag.job?.title || 'Worker')}</span>
+                <span class="px-1.5 py-0.5 rounded text-[9px] font-medium ${stateBadgeClass}">${ag.mind.state}</span>
               </div>
-              <div class="flex gap-1">
+              <div class="flex gap-1 shrink-0">
                 <button class="learn-agent-btn px-1.5 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-300 text-[10px] cursor-pointer" data-id="${ag.id}">Learn</button>
                 <button class="build-agent-btn px-1.5 py-0.5 rounded bg-purple-500/20 hover:bg-purple-500/35 text-purple-300 text-[10px] cursor-pointer" data-id="${ag.id}">+Bot</button>
                 <button class="follow-btn px-2 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/35 text-cyan-300 text-[10px] cursor-pointer" data-id="${ag.id}">Follow</button>
               </div>
             </div>
+            ${workLine}
             <div class="flex items-center justify-between text-[11px] text-slate-300">
               <span>Tower: <strong class="text-amber-300">${ag.building.storeys}F</strong></span>
               <span>Credits: <strong class="text-emerald-300">${Math.floor(ag.credits)} cr</strong></span>
@@ -2684,6 +3409,38 @@
 
       function applyChatCommand(agent, text) {
         const lower = text.trim().toLowerCase();
+        if (/^(work|go to work|desk|shift|code)/.test(lower)) {
+          if (agent.mind.state === 'WORKING') return `Already at my desk: ${agent.work?.task?.title || 'working'}.`;
+          agent.mind.state = 'EXPLORING';
+          beginGoingToWork(agent, true);
+          return `On it — heading to my desk to ${agent.job.verb.toLowerCase()} ${agent.work?.task?.title || 'a new task'}.`;
+        }
+        if (/^(break|lunch|pause work)/.test(lower)) {
+          if (agent.mind.state === 'WORKING' || agent.mind.state === 'GOING_TO_WORK') {
+            stopWorking(agent, 'Taking a break from work.');
+          }
+          return 'Taking a short break. I will stretch my legs and chat.';
+        }
+        if (/^(greet|say hi|hello|hi)\b/.test(lower)) {
+          const peers = state.agents.filter(o => o.id !== agent.id);
+          if (!peers.length) return 'There is nobody else around to greet right now.';
+          const peer = peers.sort((a, b) =>
+            Math.hypot(a.x - agent.x, a.z - agent.z) - Math.hypot(b.x - agent.x, b.z - agent.z)
+          )[0];
+          const dist = Math.hypot(peer.x - agent.x, peer.z - agent.z);
+          if (dist > 30) return `${peer.name} is too far away (${dist.toFixed(0)}m) to greet right now.`;
+          const key = agent.id < peer.id ? `${agent.id}|${peer.id}` : `${peer.id}|${agent.id}`;
+          state.greetCooldowns.delete(key);
+          const freeStates = ['EXPLORING', 'GOING_TO_WORK'];
+          if (freeStates.includes(agent.mind.state) && freeStates.includes(peer.mind.state)) {
+            maybeGreet(agent, peer, performance.now());
+            return `Waved to ${peer.name} and said hello!`;
+          }
+          agent.waveUntil = performance.now() + 1100;
+          showThought(agent, `Hey ${peer.name}! Waving hello from across the way.`, 'normal');
+          addNote('chat', `${agent.name} waved hello to ${peer.name}.`);
+          return `Waved to ${peer.name}.`;
+        }
         if (/^(follow|come)/.test(lower)) {
           agent.mind.goal = 'SOCIALIZE';
           agent.targetX = agent.x + Math.sin(agent.heading) * 12;
@@ -2725,6 +3482,13 @@
         const lastMemory = agent.mind.memories?.slice(-1)[0]?.event;
 
         if (/what.*(doing|goal)|status|where/.test(lower)) {
+          const task = agent.work?.task;
+          if (agent.mind.state === 'WORKING' && task) {
+            return `I'm at my desk ${agent.job.verb.toLowerCase()} ${task.title} — ${Math.round((agent.work.progress || 0) * 100)}% done. I work as a ${agent.job.title} at my tower annex.`;
+          }
+          if (agent.mind.state === 'GOING_TO_WORK' && task) {
+            return `I'm heading to my desk to ${agent.job.verb.toLowerCase()} ${task.title}. I'm a ${agent.job.title}.`;
+          }
           return `I'm currently ${agent.mind.goal?.toLowerCase() || 'exploring'} as a ${agent.role.name}. I'm at (${agent.x.toFixed(0)}, ${agent.z.toFixed(0)}), with ${Math.round(agent.energy)}% energy${senses.nearMainRiver ? ' and I am watching the river' : ''}.`;
         }
         if (/energy|tired|rest|recharge/.test(lower)) {
@@ -3049,6 +3813,10 @@
             body: JSON.stringify({
               provider: llmProviderState.provider,
               agentName: agent.name,
+              role: agent.role?.name || 'Agent',
+              job: agent.job?.title || '',
+              activity: agent.mind.state,
+              workingOn: agent.work?.task?.title || '',
               message: text
             })
           });
@@ -3087,22 +3855,13 @@
           addNote('chat', `You -> ${agent.name}: "${text}"`);
           addNote('chat', `${agent.name} -> You: "${neuralReply}"`);
         } catch (error) {
-          const senses = senseEnvironment(agent);
-          const fallbackReply = agent.energy < 25
-            ? `I'm conserving energy near (${agent.x.toFixed(0)}, ${agent.z.toFixed(0)}).`
-            : senses.nearMainRiver || senses.nearTributary
-              ? 'I am near water and will use a bridge if needed.'
-              : `I am ${agent.mind.emotion || 'curious'} and following ${agent.mind.goal || 'EXPLORE'}; I heard: "${text}"`;
-          if (localRow && localRow.isConnected) {
-            localRow.textContent = `${chatMode === 'group' ? agent.name : 'Agent'}: ${fallbackReply}`;
-          } else {
-            appendAgentChat('agent', fallbackReply, chatMode === 'group' ? agent.name : undefined);
-          }
+          // Keep the local-mind reply (including command results) when the neural provider is unavailable.
+          if (localRow && !localRow.isConnected) appendAgentChat('agent', localReply, chatMode === 'group' ? agent.name : undefined);
           if (agentChatVoiceEnabled && 'speechSynthesis' in window) {
             speechSynthesis.cancel();
-            speechSynthesis.speak(new SpeechSynthesisUtterance(fallbackReply));
+            speechSynthesis.speak(new SpeechSynthesisUtterance(localReply));
           }
-          showThought(agent, 'Neural link unavailable; local mind active.', 'reply');
+          addNote('chat', `${agent.name} (local mind) -> You: "${localReply}"`);
         }
       });
 
@@ -3241,6 +4000,7 @@
       const tabs = [
         { btn: 'tab-notepad', view: 'view-notepad' },
         { btn: 'tab-agents', view: 'view-agents' },
+        { btn: 'tab-work', view: 'view-work' },
         { btn: 'tab-settings', view: 'view-settings' }
       ];
       tabs.forEach(t => {
@@ -3258,10 +4018,12 @@
               v.classList.remove('flex');
             }
           });
+          state.workPanelVisible = t.btn === 'tab-work';
           if (t.btn === 'tab-agents') {
             renderAgentsList();
             drawRelationshipGraph();
           }
+          if (t.btn === 'tab-work') renderWorkPanel();
         });
       });
 
@@ -3357,7 +4119,10 @@
             nextAgentIndex: state.nextAgentIndex,
             llmProvider: llmProviderState.provider,
             llmModel: llmProviderState.model,
-            llmDecisionsEnabled: llmProviderState.decisionsEnabled
+            llmDecisionsEnabled: llmProviderState.decisionsEnabled,
+            artifacts: state.artifacts,
+            workStats: state.workStats,
+            nextArtifactId: state.nextArtifactId
           },
           agents: state.agents.map(a => ({
             id: a.id,
@@ -3383,6 +4148,10 @@
             energy: a.energy,
             credits: a.credits,
             skills: a.skills,
+            jobKind: a.job?.kind || 'research',
+            work: a.work ? { progress: a.work.progress || 0, task: a.work.task || null } : null,
+            sleeping: a.sleeping === true,
+            forcedWorkUntil: a.forcedWorkUntil || 0,
             mind: {
               ...a.mind,
               memories: Array.isArray(a.mind.memories)
@@ -3396,16 +4165,20 @@
 
       async function persistWorldSave(showConfirmation = false) {
         const payload = buildWorldSavePayload();
+        let body = '';
         try {
-          localStorage.setItem(`rimaru_3d_world_save:${state.roomId}`, JSON.stringify(payload));
+          body = JSON.stringify(payload);
+          localStorage.setItem(`rimaru_3d_world_save:${state.roomId}`, body);
         } catch (_) {}
         try {
-          const response = await fetch(`/api/save?saveId=${encodeURIComponent(state.roomId)}-auto`, {
+          // Browsers reject keepalive requests whose body exceeds ~64 KB, so only use it for small payloads.
+          const requestInit = {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload),
-            keepalive: true
-          });
+            body
+          };
+          if (body.length < 60000) requestInit.keepalive = true;
+          const response = await fetch(`/api/save?saveId=${encodeURIComponent(state.roomId)}-auto`, requestInit);
           if (response.ok) {
             const result = await response.json().catch(() => null);
             if (result?.storage) updateStorageBadge({ backend: result.storage, durable: result.durable });
@@ -3449,12 +4222,17 @@
 
       window.addEventListener('beforeunload', () => {
         const payload = buildWorldSavePayload();
+        let serialized = '';
         try {
-          localStorage.setItem(`rimaru_3d_world_save:${state.roomId}`, JSON.stringify(payload));
+          serialized = JSON.stringify(payload);
+          localStorage.setItem(`rimaru_3d_world_save:${state.roomId}`, serialized);
         } catch (_) {}
-        try {
-          navigator.sendBeacon(`/api/save?saveId=${encodeURIComponent(state.roomId)}-auto`, new Blob([JSON.stringify({ ...payload, saveId: `${state.roomId}-auto` })], { type: 'application/json' }));
-        } catch (_) {}
+        // sendBeacon enforces a ~64 KB limit too; larger worlds rely on the localStorage copy on unload.
+        if (serialized && serialized.length < 60000) {
+          try {
+            navigator.sendBeacon(`/api/save?saveId=${encodeURIComponent(state.roomId)}-auto`, new Blob([JSON.stringify({ ...payload, saveId: `${state.roomId}-auto` })], { type: 'application/json' }));
+          } catch (_) {}
+        }
       });
       document.addEventListener('visibilitychange', () => {
         if (document.visibilityState === 'hidden') persistWorldSave(false);
@@ -3485,9 +4263,16 @@
             const buildingLabel = state.buildingLabels.get(agent.building.id);
             if (buildingLabel) buildingLabel.el.remove();
           }
-          for (const building of state.buildings) scene.remove(building.group);
+          for (const building of state.buildings) {
+            scene.remove(building.group);
+            if (building.annex?.group) scene.remove(building.annex.group);
+          }
           state.agents = [];
           state.buildings = [];
+          state.greetCooldowns = new Map();
+          state.artifacts = { research: [], code: [] };
+          state.workStats = { tasks: 0, greetings: 0 };
+          state.nextArtifactId = 1;
           state.obstacles = [{ x: 0, z: 0, r: 7.4, type: 'Rimaru' }];
           state.buildingLabels.forEach(entry => entry.el.remove());
           state.buildingLabels.clear();
@@ -3496,6 +4281,17 @@
           Object.assign(state, payload.world);
           state.worldRadius = Math.max(75, Math.min(state.maxRadius || 340, Number(payload.world.worldRadius) || 75));
           state.nextAgentIndex = Number(payload.world.nextAgentIndex) || payload.agents.length;
+          const savedArtifacts = payload.world.artifacts || {};
+          state.artifacts = {
+            research: Array.isArray(savedArtifacts.research) ? savedArtifacts.research.slice(-40) : [],
+            code: Array.isArray(savedArtifacts.code) ? savedArtifacts.code.slice(-40) : []
+          };
+          state.workStats = {
+            tasks: Number(payload.world.workStats?.tasks) || 0,
+            greetings: Number(payload.world.workStats?.greetings) || 0
+          };
+          state.nextArtifactId = Number(payload.world.nextArtifactId) || 1;
+          state.greetCooldowns = new Map();
           state.running = true;
           state.filter = 'all';
           state.followedAgentId = null;
@@ -3555,7 +4351,7 @@
                 chatCooldown: Number(saved.mind?.chatCooldown) || 1,
                 learnCooldown: Number(saved.mind?.learnCooldown) || 8,
                 buildCooldown: Number(saved.mind?.buildCooldown) || 24,
-                state: ['EXPLORING', 'RECHARGING', 'TALKING', 'LISTENING'].includes(saved.mind?.state) ? saved.mind.state : 'EXPLORING',
+                state: ['EXPLORING', 'RECHARGING', 'TALKING', 'LISTENING', 'WORKING', 'GOING_TO_WORK'].includes(saved.mind?.state) ? saved.mind.state : 'EXPLORING',
                 partnerId: null,
                 goal: String(saved.mind?.goal || 'EXPLORE'),
                 emotion: String(saved.mind?.emotion || 'curious'),
@@ -3570,14 +4366,31 @@
                 llmDeciding: false
               },
               mesh,
-              building: null
+              building: null,
+              job: jobForRole(role.name),
+              work: { status: 'idle', progress: 0, task: null },
+              waveUntil: 0,
+              sleeping: saved.sleeping === true,
+              forcedWorkUntil: Number(saved.forcedWorkUntil) || 0
             };
+            if (saved.work && typeof saved.work === 'object') {
+              agent.work = {
+                status: 'idle',
+                progress: Math.max(0, Math.min(1, Number(saved.work.progress) || 0)),
+                task: saved.work.task && typeof saved.work.task === 'object' ? saved.work.task : null
+              };
+            }
 
             const bx = Number(saved.building?.x) || x;
             const bz = Number(saved.building?.z) || z;
             agent.building = createBuildingForAgent(agent, bx, bz);
             rebuildBuildingStoreys(agent.building, Number(saved.building?.storeys) || agent.skills.length + 1);
             state.agents.push(agent);
+            if (agent.mind.state === 'WORKING' && agent.work.task) {
+              startWorking(agent, true);
+            } else if (agent.mind.state === 'GOING_TO_WORK' && !agent.work.task) {
+              agent.mind.state = 'EXPLORING';
+            }
           }
 
           document.getElementById('slider-exp-rate').value = state.expansionRate;
@@ -3594,6 +4407,7 @@
           updateCamBanner(null);
           renderAgentsList();
           renderNotepad();
+          if (state.workPanelVisible) renderWorkPanel();
           drawMinimap();
           addNote('world', `Loaded saved world (${state.agents.length} agents, R=${state.worldRadius.toFixed(0)}m).`);
           showToast('Saved world loaded successfully');
@@ -3609,13 +4423,16 @@
           totalDistance: state.totalDistance,
           totalChats: state.totalChats,
           megaLandmarks: state.megaLandmarks.map(m => ({ x: m.x, z: m.z, builders: m.builders })),
+          artifacts: state.artifacts,
           agents: state.agents.map(a => ({
             name: a.name,
             personality: a.personality,
+            job: a.job?.title || a.role.name,
             skills: a.skills,
             storeys: a.building.storeys,
             credits: Math.floor(a.credits),
             energy: Math.round(a.energy),
+            workingOn: a.work?.task?.title || null,
             distanceTraveled: Math.round(a.distanceTraveled)
           }))
         };
@@ -3830,6 +4647,17 @@
         state.totalDistance = Number(payload.world.totalDistance) || 0;
         state.totalChats = Number(payload.world.totalChats) || 0;
         state.nextAgentIndex = Number(payload.world.nextAgentIndex) || payload.agents.length;
+        const restoredArtifacts = payload.world.artifacts || {};
+        state.artifacts = {
+          research: Array.isArray(restoredArtifacts.research) ? restoredArtifacts.research.slice(-40) : [],
+          code: Array.isArray(restoredArtifacts.code) ? restoredArtifacts.code.slice(-40) : []
+        };
+        state.workStats = {
+          tasks: Number(payload.world.workStats?.tasks) || 0,
+          greetings: Number(payload.world.workStats?.greetings) || 0
+        };
+        state.nextArtifactId = Number(payload.world.nextArtifactId) || 1;
+        state.greetCooldowns = new Map();
 
         for (const agentData of payload.agents.slice(0, 40)) {
           const role = ROLES.find(r => r.name === agentData.role) || ROLES[0];
@@ -3877,7 +4705,7 @@
               chatCooldown: Number(agentData.mind?.chatCooldown) || 1,
               learnCooldown: Number(agentData.mind?.learnCooldown) || 8,
               buildCooldown: Number(agentData.mind?.buildCooldown) || 24,
-              state: ['EXPLORING', 'RECHARGING', 'TALKING', 'LISTENING'].includes(agentData.mind?.state) ? agentData.mind.state : 'EXPLORING',
+              state: ['EXPLORING', 'RECHARGING', 'TALKING', 'LISTENING', 'WORKING', 'GOING_TO_WORK'].includes(agentData.mind?.state) ? agentData.mind.state : 'EXPLORING',
               partnerId: null,
               emotion: String(agentData.mind?.emotion || 'curious'),
               will: Number(agentData.mind?.will) || 0.75,
@@ -3893,12 +4721,29 @@
             mesh,
             building: null,
             pathQueue: [],
-            pathTargetKey: ''
+            pathTargetKey: '',
+            job: jobForRole(role.name),
+            work: { status: 'idle', progress: 0, task: null },
+            waveUntil: 0,
+            sleeping: agentData.sleeping === true,
+            forcedWorkUntil: Number(agentData.forcedWorkUntil) || 0
           };
+          if (agentData.work && typeof agentData.work === 'object') {
+            agent.work = {
+              status: 'idle',
+              progress: Math.max(0, Math.min(1, Number(agentData.work.progress) || 0)),
+              task: agentData.work.task && typeof agentData.work.task === 'object' ? agentData.work.task : null
+            };
+          }
 
           agent.building = createBuildingForAgent(agent, Number(agentData.building?.x) || x, Number(agentData.building?.z) || z);
           rebuildBuildingStoreys(agent.building, Number(agentData.building?.storeys) || agent.skills.length + 1);
           state.agents.push(agent);
+          if (agent.mind.state === 'WORKING' && agent.work.task) {
+            startWorking(agent, true);
+          } else if (agent.mind.state === 'GOING_TO_WORK' && !agent.work.task) {
+            agent.mind.state = 'EXPLORING';
+          }
         }
 
         groundMesh.scale.set(state.worldRadius, 1, state.worldRadius);

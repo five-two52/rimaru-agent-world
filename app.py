@@ -517,8 +517,14 @@ def api_chat():
     if any(term in message.lower() for term in BLOCKED_CHAT_TERMS):
         return jsonify({"error": "Message contains a blocked pattern"}), 400
 
+    context = {
+        "role": str(payload.get("role", "")).strip()[:40],
+        "job": str(payload.get("job", "")).strip()[:80],
+        "activity": str(payload.get("activity", "")).strip()[:40],
+        "workingOn": str(payload.get("workingOn", "")).strip()[:120],
+    }
     try:
-        result = chat_completion(message, agent_name, provider)
+        result = chat_completion(message, agent_name, provider, context=context)
         return jsonify(result)
     except Exception as exc:
         return jsonify({"error": "Coarena request failed", "detail": str(exc)}), 502

@@ -102,13 +102,16 @@
     <!-- Tabs -->
     <div class="flex border-b border-slate-700/70 bg-slate-900/50">
       <button id="tab-notepad" class="flex-1 py-2.5 text-xs font-semibold text-cyan-300 border-b-2 border-cyan-400 cursor-pointer">
-        Notepad Log
+        Notepad
       </button>
       <button id="tab-agents" class="flex-1 py-2.5 text-xs font-semibold text-slate-400 hover:text-slate-200 border-b-2 border-transparent cursor-pointer">
-        Agent Minds
+        Minds
+      </button>
+      <button id="tab-work" class="flex-1 py-2.5 text-xs font-semibold text-slate-400 hover:text-slate-200 border-b-2 border-transparent cursor-pointer">
+        Work Life
       </button>
       <button id="tab-settings" class="flex-1 py-2.5 text-xs font-semibold text-slate-400 hover:text-slate-200 border-b-2 border-transparent cursor-pointer">
-        World &amp; Rate
+        World
       </button>
     </div>
 
@@ -120,6 +123,7 @@
           <button data-filter="move" class="np-filter px-2 py-1 rounded bg-slate-800 text-slate-400 hover:text-slate-200 cursor-pointer">Moves</button>
           <button data-filter="chat" class="np-filter px-2 py-1 rounded bg-slate-800 text-slate-400 hover:text-slate-200 cursor-pointer">Chats</button>
           <button data-filter="skill" class="np-filter px-2 py-1 rounded bg-slate-800 text-slate-400 hover:text-slate-200 cursor-pointer">Skills</button>
+          <button data-filter="work" class="np-filter px-2 py-1 rounded bg-slate-800 text-slate-400 hover:text-slate-200 cursor-pointer">Work</button>
           <button data-filter="world" class="np-filter px-2 py-1 rounded bg-slate-800 text-slate-400 hover:text-slate-200 cursor-pointer">World</button>
         </div>
         <div class="flex gap-1">
@@ -162,7 +166,33 @@
       <div id="agents-list" class="space-y-2"></div>
     </div>
 
-    <!-- Tab 3: World & Rate Controls -->
+    <!-- Tab 3: Work Life (daily routine, research & code outputs) -->
+    <div id="view-work" class="flex-1 hidden flex-col min-h-0 overflow-y-auto p-2.5 space-y-2.5 text-xs">
+      <div id="work-summary"></div>
+      <div>
+        <div class="mb-1 flex items-center justify-between">
+          <span class="text-[10px] font-semibold text-slate-300">Workforce Roster</span>
+          <span class="text-[9px] text-slate-500">shifts 09:00–12:00 &amp; 13:00–17:00</span>
+        </div>
+        <div id="work-onduty" class="space-y-1.5"></div>
+      </div>
+      <div>
+        <div class="mb-1 flex items-center justify-between">
+          <span class="text-[10px] font-semibold text-emerald-300">Research Papers &amp; Field Surveys</span>
+          <span class="text-[9px] text-slate-500">published</span>
+        </div>
+        <div id="work-research" class="space-y-1.5"></div>
+      </div>
+      <div>
+        <div class="mb-1 flex items-center justify-between">
+          <span class="text-[10px] font-semibold text-purple-300">Shipped Code</span>
+          <span class="text-[9px] text-slate-500">commits &amp; features</span>
+        </div>
+        <div id="work-code" class="space-y-1.5"></div>
+      </div>
+    </div>
+
+    <!-- Tab 4: World & Rate Controls -->
     <div id="view-settings" class="flex-1 hidden flex-col min-h-0 overflow-y-auto p-3 space-y-4 text-xs">
       <div class="space-y-1.5">
         <div class="flex justify-between">
@@ -242,8 +272,6 @@
             Debug: Off
           </button>
         </div>
-          Refresh Models
-        </button>
         <p id="llm-provider-status" class="text-[10px] text-slate-400">Checking provider status...</p>
         <div id="llm-diagnostics" class="grid grid-cols-2 gap-1 rounded-lg border border-slate-700/60 bg-slate-950/40 p-2 text-[9px] text-slate-400">
           <span>Provider: <strong id="llm-diagnostic-provider" class="text-cyan-300">-</strong></span>
