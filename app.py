@@ -10,8 +10,14 @@ load_dotenv()
 from pathlib import Path
 
 app = Flask(__name__, template_folder="templates", static_folder="static")
-DATA_DIR = Path(os.getenv("RIMARU_DATA_DIR", "/app/data" if os.path.exists("/app") else "./data"))
-DATA_DIR.mkdir(parents=True, exist_ok=True)
+default_data_dir = "/tmp/rimaru-data" if os.getenv("VERCEL") else ("/app/data" if os.path.exists("/app") else "./data")
+DATA_DIR = Path(os.getenv("RIMARU_DATA_DIR", default_data_dir))
+try:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+except OSError:
+    # Serverless filesystems may be read-only outside their temporary directory.
+    DATA_DIR = Path("/tmp/rimaru-data")
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
 SAVE_FILE = DATA_DIR / "rimaru-save.json"
 
 
