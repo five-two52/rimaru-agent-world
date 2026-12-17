@@ -1263,6 +1263,15 @@
           stepAccum: 0,
           stuckTime: 0,
           stuckRecoveryCooldown: 0,
+          commonSense: {
+            avoidRiverRisk: 1,
+            hazardTolerance: 0.65,
+            preferredBridgeId: null,
+            lastSafePosition: { x: startX, z: startZ },
+            routeMemory: [],
+            socialThreshold: 35,
+            rechargeThreshold: 24
+          },
           lastProgressX: startX,
           lastProgressZ: startZ,
           walkPhase: Math.random() * Math.PI * 2,
@@ -1541,6 +1550,70 @@
       // ==========================================
       // 12. SIMULATION LOOP
       // ==========================================
+      function senseEnvironment(agent) {
+        const nearbyAgents = state.agents.filter(other =>
+          other.id !== agent.id && Math.hypot(other.x - agent.x, other.z - agent.z) < 14
+        );
+        const nearbyHazards = state.obstacles.filter(obs =>
+          obs.type !== 'Rimaru' && Math.hypot(obs.x - agent.x, obs.z - agent.z) < obs.r + 10
+        );
+
+        const riverSide = agent.x - riverXAtZ(agent.z);
+        const tributarySide = agent.z - river2ZAtX(agent.x);
+        const nearMainRiver = Math.abs(riverSide) < 9;
+        const nearTributary = Math.abs(tributarySide) < 7;
+        const nearbyBridges = state.bridges.filter(bridge =>
+          Math.hypot(bridge.x - agent.x, bridge.z - agent.z) < 35
+        ).sort((a, b) =>
+          Math.hypot(a.x - agent.x, a.z - agent.z) - Math.hypot(b.x - agent.x, b.z - agent.z)
+        );
+
+        const weatherPenalty = state.weather === 'rain' ? 18 : state.weather === 'snow' ? 10 : 0;
+        const darknessPenalty = state.skyTime > 75 ? 12 : state.skyTime > 45 ? 5 : 0;
+
+        return {
+          nearbyAgents,
+          nearbyHazards,
+          nearMainRiver,
+          nearTributary,
+          nearbyBridges,
+          riverSide,
+          tributarySide,
+          weatherPenalty,
+          darknessPenalty,
+          timePressure: weatherPenalty + darknessPenalty,
+          energyRisk: 100 - agent.energy,
+          socialNeed: 100 - (agent.mind.social || 50)
+        };
+      }
+
+      function chooseCommonSenseGoal(agent) {
+        const senses = senseEnvironment(agent);
+        const cs = agent.commonSense;
+
+        if (agent.energy < (cs?.rechargeThreshold || 24) || senses.energyRisk > 72) {
+          agent.commonSense.lastSafePosition = { x: agent.x, z: agent.z };
+          return 'RECHARGE';
+        }
+
+        if (senses.nearMainRiver || senses.nearTributary) {
+          if (senses.nearbyBridges.length) {
+            agent.commonSense.preferredBridgeId = `${senses.nearbyBridges[0].x.toFixed(1)},${senses.nearbyBridges[0].z.toFixed(1)}`;
+            agent.commonSense.routeMemory.push({ type: 'bridge', x: senses.nearbyBridges[0].x, z: senses.nearbyBridges[0].z });
+            agent.commonSense.routeMemory = agent.commonSense.routeMemory.slice(-12);
+          }
+          return 'EXPLORE';
+        }
+
+        if (senses.nearbyHazards.length >= 3 && senses.timePressure > 10) return 'RECHARGE';
+        if ((agent.mind.social || 50) < (cs?.socialThreshold || 35) && senses.nearbyAgents.length) return 'SOCIALIZE';
+        if ((agent.mind.curiosity || 50) > 72) return 'EXPLORE';
+        if (agent.role.name === 'Scholar' && agent.skills.length < 6) return 'LEARN';
+        if (agent.role.name === 'Builder' && agent.distanceTraveled > 38) return 'BUILD';
+
+        return agent.mind.goal || 'EXPLORE';
+      }
+
       function pickNewTarget(agent) {
         agent.pathQueue = [];
         agent.pathTargetKey = '';
@@ -1791,6 +1864,9 @@
           ag.x += Math.sin(ag.heading) * step;
           ag.z += Math.cos(ag.heading) * step;
           ag.distanceTraveled += step;
+          if (ag.commonSense && step > 0.02) {
+            ag.commonSense.lastSafePosition = { x: ag.x, z: ag.z };
+          }
           ag.stepAccum += step;
           state.totalDistance += step;
           ag.energy = Math.max(0, ag.energy - step * 0.35);
@@ -2035,6 +2111,33 @@
               ag.stuckTime = 0;
               ag.lastProgressX = ag.x;
               ag.lastProgressZ = ag.z;
+            }
+
+            ag.commonSense = ag.commonSense || {
+              avoidRiverRisk: 1,
+              hazardTolerance: 0.65,
+              preferredBridgeId: null,
+              lastSafePosition: { x: ag.x, z: ag.z },
+              routeMemory: [],
+              socialThreshold: 35,
+              rechargeThreshold: 24
+            };
+
+            const localGoal = chooseCommonSenseGoal(ag);
+            if (!llmProviderState.decisionsEnabled) {
+              ag.mind.goal = localGoal;
+              if (localGoal === 'RECHARGE' && ag.mind.state !== 'RECHARGING') {
+                ag.mind.state = 'RECHARGING';
+                showThought(ag, 'Common sense: low energy, returning to safety.', 'learning');
+              }
+              if (localGoal === 'SOCIALIZE' && ag.mind.state === 'EXPLORING') {
+                const nearby = senseEnvironment(ag).nearbyAgents;
+                if (nearby.length) {
+                  ag.targetX = nearby[0].x;
+                  ag.targetZ = nearby[0].z;
+                  refreshAgentPath(ag);
+                }
+              }
             }
 
             ag.mind.rest = ag.energy;
@@ -2765,6 +2868,7 @@
             stepAccum: a.stepAccum,
             stuckTime: a.stuckTime,
             stuckRecoveryCooldown: a.stuckRecoveryCooldown,
+            commonSense: a.commonSense,
             lastProgressX: a.lastProgressX,
             lastProgressZ: a.lastProgressZ,
             walkPhase: a.walkPhase,
@@ -2921,6 +3025,7 @@
               stepAccum: Number(saved.stepAccum) || 0,
               stuckTime: Number(saved.stuckTime) || 0,
               stuckRecoveryCooldown: Number(saved.stuckRecoveryCooldown) || 0,
+              commonSense: saved.commonSense || null,
               lastProgressX: Number.isFinite(saved.lastProgressX) ? saved.lastProgressX : x,
               lastProgressZ: Number.isFinite(saved.lastProgressZ) ? saved.lastProgressZ : z,
               walkPhase: Number(saved.walkPhase) || 0,
@@ -3233,6 +3338,15 @@
             stepAccum: Number(agentData.stepAccum) || 0,
             stuckTime: Number(agentData.stuckTime) || 0,
             stuckRecoveryCooldown: Number(agentData.stuckRecoveryCooldown) || 0,
+            commonSense: agentData.commonSense || {
+              avoidRiverRisk: 1,
+              hazardTolerance: 0.65,
+              preferredBridgeId: null,
+              lastSafePosition: { x, z },
+              routeMemory: [],
+              socialThreshold: 35,
+              rechargeThreshold: 24
+            },
             lastProgressX: Number(agentData.lastProgressX) || x,
             lastProgressZ: Number(agentData.lastProgressZ) || z,
             walkPhase: Number(agentData.walkPhase) || 0,
