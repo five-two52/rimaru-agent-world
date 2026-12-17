@@ -47,8 +47,20 @@
         return randomRoom;
       }
 
+      function createUserId() {
+        const existing = localStorage.getItem('rimaru_user_id');
+        if (existing && /^[a-zA-Z0-9_-]{4,40}$/.test(existing)) return existing;
+        const id = 'user-' + Math.random().toString(36).slice(2, 10);
+        localStorage.setItem('rimaru_user_id', id);
+        return id;
+      }
+
       const state = {
         roomId: createRoomId(),
+        userId: createUserId(),
+        multiplayerEnabled: false,
+        remoteGhosts: new Map(),
+        presenceTimer: null,
         running: true,
         simSpeed: 1,
         soundEnabled: false,
@@ -71,6 +83,9 @@
         notepad: [],
         agents: [],
         buildings: [],
+        multiplayerSocket: null,
+        roomUsers: [],
+        remoteAgentStates: new Map(),
         roads: [],
         roadNodes: [{ x: 0, z: 0 }],
         trees: [],
@@ -1988,6 +2003,23 @@
         lastTime = now;
         if (now - obstacleGridBuiltAt > 1000) rebuildObstacleGrid(now);
 
+        broadcastViewState(now);
+        for (const [ghostId, ghost] of state.remoteGhosts) {
+          ghost.core.rotation.y += dt * 1.6;
+          ghost.ring.rotation.z -= dt * 0.6;
+          const age = now - ghost.lastSeen;
+          if (age > 8000) {
+            scene.remove(ghost.group);
+            ghost.core.geometry.dispose();
+            ghost.core.material.dispose();
+            ghost.ring.geometry.dispose();
+            ghost.ring.material.dispose();
+            state.remoteGhosts.delete(ghostId);
+          } else {
+            ghost.group.visible = age < 6000;
+          }
+        }
+
         const beacon = rimaruGroup.getObjectByName('rimaruBeacon');
         if (beacon) {
           beacon.position.y = 53.6 + Math.sin(now * 0.003) * 0.7;
@@ -2728,14 +2760,145 @@
         return `I hear you. As a ${agent.role.name}, I am ${agent.mind.emotion || 'curious'} and currently ${agent.mind.goal?.toLower?agent.mind.goal.toLowerCase():'exploring'}.`;
       }
 
-      function appendAgentChat(role, text) {
-        if (!agentChatMessages) return;
+      function setPresenceLabel(text, title) {
+        const el = document.getElementById('room-presence');
+        if (!el) return;
+        el.textContent = text;
+        if (title) el.title = title;
+      }
+
+      function updatePresenceUi(users) {
+        const names = users.map(user => user.name).filter(Boolean);
+        setPresenceLabel(
+          users.length === 1 ? '1 online' : `${users.length} online`,
+          names.length ? `In room ${state.roomId}: ${names.join(', ')}` : `Room ${state.roomId}`
+        );
+      }
+
+      function getRemoteGhost(agentId, name) {
+        let ghost = state.remoteGhosts.get(agentId);
+        if (ghost) return ghost;
+        const group = new THREE.Group();
+        const core = new THREE.Mesh(
+          new THREE.OctahedronGeometry(1.1, 0),
+          new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.7 })
+        );
+        core.position.y = 2.4;
+        const ring = new THREE.Mesh(
+          new THREE.RingGeometry(1.7, 2.1, 28),
+          new THREE.MeshBasicMaterial({ color: 0x22d3ee, transparent: true, opacity: 0.35, side: THREE.DoubleSide })
+        );
+        ring.rotation.x = -Math.PI / 2;
+        ring.position.y = 0.12;
+        group.add(core, ring);
+        scene.add(group);
+        ghost = { group, core, ring, lastSeen: performance.now(), name: name || 'Player' };
+        state.remoteGhosts.set(agentId, ghost);
+        return ghost;
+      }
+
+      function applyRemoteAgentState(payload) {
+        if (!payload || !payload.agentId) return;
+        if (payload.agentId === `view-${state.userId}`) return;
+        state.remoteAgentStates.set(payload.agentId, payload);
+        const ghost = getRemoteGhost(payload.agentId, payload.goal);
+        ghost.group.position.set(Number(payload.x) || 0, 0, Number(payload.z) || 0);
+        ghost.lastSeen = performance.now();
+      }
+
+      let lastViewBroadcast = 0;
+      function broadcastViewState(now) {
+        const socket = state.multiplayerSocket;
+        if (!socket || !socket.connected || now - lastViewBroadcast < 700) return;
+        lastViewBroadcast = now;
+        const followed = state.agents.find(candidate => candidate.id === state.followedAgentId);
+        socket.emit('agent-movement', {
+          roomId: state.roomId,
+          agentId: `view-${state.userId}`,
+          x: followed ? followed.x : camera.position.x,
+          z: followed ? followed.z : camera.position.z,
+          heading: followed ? followed.heading : 0,
+          goal: followed ? followed.name : 'observing'
+        });
+      }
+
+      function connectMultiplayerRoom() {
+        if (!window.io) {
+          setPresenceLabel('Single-player', 'Live sync needs the Flask server (Docker or Render).');
+          return;
+        }
+        fetch('/api/status', { cache: 'no-store' })
+          .then(response => response.ok ? response.json() : null)
+          .then(status => {
+            if (status && status.realtime === false) {
+              setPresenceLabel('Single-player', 'Live sync is disabled on serverless hosting. Run the Flask server for multiplayer.');
+              return;
+            }
+            openMultiplayerSocket();
+          })
+          .catch(() => openMultiplayerSocket());
+      }
+
+      function openMultiplayerSocket() {
+        const socket = window.io({ reconnectionAttempts: 5, timeout: 8000 });
+        state.multiplayerSocket = socket;
+        let reportedFailure = false;
+
+        socket.on('connect', () => {
+          reportedFailure = false;
+          state.multiplayerEnabled = true;
+          socket.emit('join-room', {
+            roomId: state.roomId,
+            userId: state.userId,
+            name: localStorage.getItem('rimaru_player_name') || 'Explorer'
+          });
+          clearInterval(state.presenceTimer);
+          state.presenceTimer = setInterval(() => {
+            if (socket.connected) socket.emit('room-heartbeat', { roomId: state.roomId });
+          }, 30000);
+        });
+
+        socket.on('connect_error', () => {
+          state.multiplayerEnabled = false;
+          if (reportedFailure) return;
+          reportedFailure = true;
+          setPresenceLabel('Single-player', 'Live sync unavailable; the world still runs locally.');
+        });
+
+        socket.on('disconnect', () => {
+          state.multiplayerEnabled = false;
+          updatePresenceUi([]);
+          setPresenceLabel('Reconnecting…', 'Lost the room connection; retrying.');
+        });
+
+        socket.on('room-presence', payload => {
+          state.roomUsers = payload.users || [];
+          updatePresenceUi(state.roomUsers);
+        });
+
+        socket.on('room-state', payload => {
+          (payload.agents || []).forEach(applyRemoteAgentState);
+        });
+
+        socket.on('agent-movement', applyRemoteAgentState);
+
+        socket.on('room-chat', payload => {
+          if (!payload || payload.userId === state.userId) return;
+          appendAgentChat('agent', payload.message, payload.name);
+        });
+
+        socket.on('room-error', payload => showToast(payload?.error || 'Room error'));
+      }
+
+      function appendAgentChat(role, text, label) {
+        if (!agentChatMessages) return null;
         const row = document.createElement('div');
         row.className = role === 'you' ? 'mb-1 text-right text-cyan-200' : 'mb-1 text-left text-slate-200';
-        row.textContent = `${role === 'you' ? 'You' : 'Agent'}: ${text}`;
+        row.textContent = `${label || (role === 'you' ? 'You' : 'Agent')}: ${text}`;
         agentChatMessages.appendChild(row);
         while (agentChatMessages.children.length > 60) agentChatMessages.removeChild(agentChatMessages.firstChild);
         agentChatMessages.scrollTop = agentChatMessages.scrollHeight;
+        return row;
       }
 
       function getChatAgent() {
@@ -2804,21 +2967,22 @@
         appendAgentChat('you', text);
         agentChatInput.value = '';
         agentChatTarget.textContent = `Talking to ${agent.name}`;
-        appendAgentChat('agent', 'Thinking...');
+
+        if (chatMode === 'group' && state.multiplayerSocket?.connected) {
+          state.multiplayerSocket.emit('room-chat', { roomId: state.roomId, message: text });
+        }
 
         const commandReply = applyChatCommand(agent, text);
         const localReply = commandReply || createLocalAgentReply(agent, text);
+        const localRow = appendAgentChat('agent', localReply, chatMode === 'group' ? agent.name : undefined);
 
         if (chatMode === 'group') {
-          appendAgentChat('agent', `${agent.name}: ${localReply}`);
           const nearby = state.agents.filter(other =>
             other.id !== agent.id && Math.hypot(other.x - agent.x, other.z - agent.z) < 18
           ).slice(0, 4);
           for (const peer of nearby) {
-            appendAgentChat('agent', `${peer.name}: ${createLocalAgentReply(peer, text)}`);
+            appendAgentChat('agent', createLocalAgentReply(peer, text), peer.name);
           }
-        } else {
-          appendAgentChat('agent', localReply);
         }
         showThought(agent, localReply, 'reply');
 
@@ -2846,7 +3010,11 @@
           if (!response.ok) throw new Error(data.detail || data.error || 'Agent chat failed');
 
           const neuralReply = data.reply || localReply;
-          appendAgentChat('agent', neuralReply);
+          if (localRow && localRow.isConnected) {
+            localRow.textContent = `${chatMode === 'group' ? agent.name : 'Agent'}: ${neuralReply}`;
+          } else {
+            appendAgentChat('agent', neuralReply, chatMode === 'group' ? agent.name : undefined);
+          }
           const unreadBadge = document.getElementById('agent-chat-unread');
           if (document.getElementById('agent-chat-messages')?.classList.contains('hidden')) {
             agentChatUnread++;
@@ -2861,20 +3029,29 @@
             utterance.rate = 1;
             speechSynthesis.speak(utterance);
           }
-          agent.chatHistory.push({ role: 'agent', text: neuralReply, at: Date.now(), neural: true });
+          const lastEntry = agent.chatHistory[agent.chatHistory.length - 1];
+          if (lastEntry && lastEntry.role === 'agent' && !lastEntry.neural) {
+            lastEntry.text = neuralReply;
+            lastEntry.neural = true;
+          } else {
+            agent.chatHistory.push({ role: 'agent', text: neuralReply, at: Date.now(), neural: true });
+          }
           agent.chatHistory = agent.chatHistory.slice(-40);
-          showThought(agent, data.reply || 'I am listening.', 'reply');
+          showThought(agent, neuralReply, 'reply');
           addNote('chat', `You -> ${agent.name}: "${text}"`);
-          addNote('chat', `${agent.name} -> You: "${data.reply || 'I am listening.'}"`);
+          addNote('chat', `${agent.name} -> You: "${neuralReply}"`);
         } catch (error) {
-          if (agentChatMessages?.lastElementChild) agentChatMessages.lastElementChild.remove();
           const senses = senseEnvironment(agent);
           const fallbackReply = agent.energy < 25
-            ? `I'm conserving energy near (${agent.x.toFixed(0)}, ${agent.z.toFixed(0)}).` 
+            ? `I'm conserving energy near (${agent.x.toFixed(0)}, ${agent.z.toFixed(0)}).`
             : senses.nearMainRiver || senses.nearTributary
               ? 'I am near water and will use a bridge if needed.'
               : `I am ${agent.mind.emotion || 'curious'} and following ${agent.mind.goal || 'EXPLORE'}; I heard: "${text}"`;
-          appendAgentChat('agent', fallbackReply);
+          if (localRow && localRow.isConnected) {
+            localRow.textContent = `${chatMode === 'group' ? agent.name : 'Agent'}: ${fallbackReply}`;
+          } else {
+            appendAgentChat('agent', fallbackReply, chatMode === 'group' ? agent.name : undefined);
+          }
           if (agentChatVoiceEnabled && 'speechSynthesis' in window) {
             speechSynthesis.cancel();
             speechSynthesis.speak(new SpeechSynthesisUtterance(fallbackReply));
@@ -3696,6 +3873,7 @@
         loadLlmModels(llmProviderState.provider);
         startWorldAutosave();
         drawMinimap();
+        connectMultiplayerRoom();
         requestAnimationFrame(animate);
       });
     })();

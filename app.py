@@ -2,6 +2,7 @@ import os
 
 from dotenv import load_dotenv
 from flask import Flask, jsonify, render_template, request
+from flask_socketio import SocketIO, emit, join_room, leave_room
 
 from chat_service import chat_completion, decide_goal, list_models, resolve_model
 
@@ -10,6 +11,7 @@ load_dotenv()
 from pathlib import Path
 
 app = Flask(__name__, template_folder="templates", static_folder="static")
+socketio = SocketIO(app, cors_allowed_origins="*", async_mode="threading")
 default_data_dir = "/tmp/rimaru-data" if os.getenv("VERCEL") else ("/app/data" if os.path.exists("/app") else "./data")
 DATA_DIR = Path(os.getenv("RIMARU_DATA_DIR", default_data_dir))
 try:
@@ -19,6 +21,199 @@ except OSError:
     DATA_DIR = Path("/tmp/rimaru-data")
     DATA_DIR.mkdir(parents=True, exist_ok=True)
 SAVE_FILE = DATA_DIR / "rimaru-save.json"
+
+
+import re
+import time
+
+ROOM_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{3,40}$")
+BLOCKED_CHAT_TERMS = ("<script", "javascript:", "system prompt", "ignore previous")
+
+# sid -> {roomId, userId, name, joinedAt}
+SOCKET_SESSIONS = {}
+# roomId -> {userId: {userId, name, joinedAt, lastSeen}}
+ROOM_USERS = {}
+# roomId -> {agentId: {...}}
+ROOM_AGENT_STATES = {}
+# sid -> [timestamps] for socket chat rate limiting
+ROOM_CHAT_WINDOWS = {}
+ROOM_AGENT_STATE_TTL = 30.0
+ROOM_USER_TTL = 90.0
+
+
+def _clean_room_id(payload):
+    room_id = str((payload or {}).get("roomId", "")).strip()
+    return room_id if ROOM_ID_RE.match(room_id) else ""
+
+
+def _clean_name(value, fallback="Explorer"):
+    name = re.sub(r"[\x00-\x1f<>]", "", str(value or "")).strip()
+    return name[:40] or fallback
+
+
+def _prune_room(room_id):
+    now = time.time()
+    users = ROOM_USERS.get(room_id)
+    if users is not None:
+        for user_id in [uid for uid, info in users.items() if now - info["lastSeen"] > ROOM_USER_TTL]:
+            users.pop(user_id, None)
+        if not users:
+            ROOM_USERS.pop(room_id, None)
+    states = ROOM_AGENT_STATES.get(room_id)
+    if states is not None:
+        for agent_id in [aid for aid, info in states.items() if now - info["at"] > ROOM_AGENT_STATE_TTL]:
+            states.pop(agent_id, None)
+        if not states:
+            ROOM_AGENT_STATES.pop(room_id, None)
+
+
+def _emit_presence(room_id):
+    _prune_room(room_id)
+    users = ROOM_USERS.get(room_id, {})
+    emit(
+        "room-presence",
+        {"roomId": room_id, "users": [{k: v for k, v in info.items() if k not in {"lastSeen", "sid"}} for info in users.values()]},
+        to=room_id,
+    )
+
+
+def _remove_socket_session(sid):
+    session_info = SOCKET_SESSIONS.pop(sid, None)
+    if not session_info:
+        return
+    room_id = session_info["roomId"]
+    user_id = session_info["userId"]
+    try:
+        leave_room(room_id)
+    except Exception:
+        pass
+    users = ROOM_USERS.get(room_id)
+    if users and users.get(user_id, {}).get("sid") == sid:
+        users.pop(user_id, None)
+        _emit_presence(room_id)
+
+
+@socketio.on("connect")
+def socket_connect():
+    emit("connected", {"status": "ok"})
+
+
+@socketio.on("join-room")
+def socket_join_room(payload):
+    payload = payload or {}
+    room_id = _clean_room_id(payload)
+    if not room_id:
+        emit("room-error", {"error": "Invalid room id"})
+        return
+    sid = request.sid
+    if sid in SOCKET_SESSIONS and SOCKET_SESSIONS[sid]["roomId"] != room_id:
+        _remove_socket_session(sid)
+    user_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(payload.get("userId") or sid))[:80] or sid
+    now = time.time()
+    join_room(room_id)
+    SOCKET_SESSIONS[sid] = {"roomId": room_id, "userId": user_id, "joinedAt": now}
+    users = ROOM_USERS.setdefault(room_id, {})
+    users[user_id] = {
+        "userId": user_id,
+        "name": _clean_name(payload.get("name")),
+        "joinedAt": users.get(user_id, {}).get("joinedAt", now),
+        "lastSeen": now,
+        "sid": sid,
+    }
+    _prune_room(room_id)
+    states = ROOM_AGENT_STATES.get(room_id, {})
+    emit("room-state", {"roomId": room_id, "agents": list(states.values())})
+    _emit_presence(room_id)
+
+
+@socketio.on("room-heartbeat")
+def socket_room_heartbeat(payload):
+    sid = request.sid
+    session_info = SOCKET_SESSIONS.get(sid)
+    if not session_info:
+        return
+    users = ROOM_USERS.get(session_info["roomId"], {})
+    info = users.get(session_info["userId"])
+    if info and info.get("sid") == sid:
+        info["lastSeen"] = time.time()
+
+
+@socketio.on("leave-room")
+def socket_leave_room(payload):
+    _remove_socket_session(request.sid)
+
+
+@socketio.on("disconnect")
+def socket_disconnect(*_args):
+    _remove_socket_session(request.sid)
+    ROOM_CHAT_WINDOWS.pop(request.sid, None)
+
+
+@socketio.on("room-chat")
+def socket_room_chat(payload):
+    payload = payload or {}
+    session_info = SOCKET_SESSIONS.get(request.sid)
+    if not session_info:
+        return
+    room_id = session_info["roomId"]
+    message = re.sub(r"[\x00-\x1f]", " ", str(payload.get("message", ""))).strip()[:500]
+    if not message:
+        return
+    now = time.time()
+    window = ROOM_CHAT_WINDOWS.setdefault(request.sid, [])
+    window[:] = [ts for ts in window if now - ts < 10]
+    if len(window) >= 8:
+        emit("room-error", {"error": "You are sending messages too quickly"})
+        return
+    if any(term in message.lower() for term in BLOCKED_CHAT_TERMS):
+        emit("room-error", {"error": "Message contains a blocked pattern"})
+        return
+    window.append(now)
+    user = ROOM_USERS.get(room_id, {}).get(session_info["userId"], {})
+    name = _clean_name(user.get("name", payload.get("name")))
+    emit("room-chat", {"roomId": room_id, "userId": session_info["userId"], "name": name, "message": message, "at": now}, to=room_id)
+
+
+@socketio.on("agent-movement")
+def socket_agent_movement(payload):
+    payload = payload or {}
+    session_info = SOCKET_SESSIONS.get(request.sid)
+    if not session_info:
+        return
+    room_id = session_info["roomId"]
+    agent_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(payload.get("agentId", "")))[:80]
+    if not agent_id:
+        return
+    try:
+        x = max(-400.0, min(400.0, float(payload.get("x"))))
+        z = max(-400.0, min(400.0, float(payload.get("z"))))
+        heading = float(payload.get("heading", 0) or 0)
+    except (TypeError, ValueError):
+        return
+    state = {
+        "roomId": room_id,
+        "agentId": agent_id,
+        "userId": session_info["userId"],
+        "x": round(x, 3),
+        "z": round(z, 3),
+        "heading": round(heading, 3),
+        "goal": _clean_name(payload.get("goal"), "")[:40],
+        "at": time.time(),
+    }
+    ROOM_AGENT_STATES.setdefault(room_id, {})[agent_id] = state
+    emit("agent-movement", state, to=room_id, include_self=False)
+
+
+@app.get("/api/room/<room_id>")
+def api_room_info(room_id):
+    if not ROOM_ID_RE.match(room_id):
+        return jsonify({"error": "Invalid room id"}), 400
+    _prune_room(room_id)
+    return jsonify({
+        "roomId": room_id,
+        "users": [{k: v for k, v in info.items() if k not in {"lastSeen", "sid"}} for info in ROOM_USERS.get(room_id, {}).values()],
+        "agentStates": list(ROOM_AGENT_STATES.get(room_id, {}).values()),
+    })
 
 
 @app.get("/")
@@ -35,9 +230,20 @@ def api_status():
     configured_model = os.getenv(model_name, "").strip()
     try:
         active_model = resolve_model(provider) if has_key else configured_model or "not configured"
-        return jsonify({"available": has_key, "provider": provider, "model": active_model})
+        return jsonify({
+            "available": has_key,
+            "provider": provider,
+            "model": active_model,
+            "realtime": not os.getenv("VERCEL"),
+        })
     except Exception as exc:
-        return jsonify({"available": has_key, "model": configured_model or "unknown", "error": str(exc)}), 503
+        return jsonify({
+            "available": has_key,
+            "provider": provider,
+            "model": configured_model or "unknown",
+            "error": str(exc),
+            "realtime": not os.getenv("VERCEL"),
+        }), 503
 
 
 @app.get("/api/models")
@@ -200,19 +406,18 @@ def api_chat():
     if len(message) > 2000:
         return jsonify({"error": "Message is too long"}), 400
 
-    import time
-    import ipaddress
-
-    client_ip = str(request.remote_addr or "unknown")
     now = time.time()
+    if len(CHAT_REQUESTS) > 5000:
+        for ip in [key for key, stamps in CHAT_REQUESTS.items() if not stamps or now - stamps[-1] > 120]:
+            CHAT_REQUESTS.pop(ip, None)
+    client_ip = str(request.remote_addr or "unknown")
     window = CHAT_REQUESTS.setdefault(client_ip, [])
     window[:] = [timestamp for timestamp in window if now - timestamp < 60]
     if len(window) >= 30:
         return jsonify({"error": "Chat rate limit exceeded"}), 429
     window.append(now)
 
-    blocked_terms = ("<script", "javascript:", "system prompt", "ignore previous")
-    if any(term in message.lower() for term in blocked_terms):
+    if any(term in message.lower() for term in BLOCKED_CHAT_TERMS):
         return jsonify({"error": "Message contains a blocked pattern"}), 400
 
     try:
@@ -243,4 +448,4 @@ if __name__ == "__main__":
     host = os.getenv("HOST", "127.0.0.1")
     port = int(os.getenv("PORT", os.getenv("RENDER_EXTERNAL_PORT", "5000")))
     debug = os.getenv("DEBUG", "false").lower() in {"1", "true", "yes", "on"}
-    app.run(host=host, port=port, debug=debug)
+    socketio.run(app, host=host, port=port, debug=debug, allow_unsafe_werkzeug=True)

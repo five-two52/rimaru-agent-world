@@ -89,6 +89,7 @@
       <button id="btn-share-room" class="px-2.5 py-1 rounded-lg bg-slate-700/60 hover:bg-slate-600/70 text-slate-100 text-xs font-medium transition cursor-pointer">
         Share Room
       </button>
+      <span id="room-presence" title="Players in this room" class="px-2 py-1 rounded-lg bg-emerald-500/10 text-emerald-300 text-[10px] font-medium border border-emerald-500/20">Connecting…</span>
       <button id="btn-toggle-panel" class="px-2.5 py-1 rounded-lg bg-slate-700/60 hover:bg-slate-600/70 text-slate-100 text-xs font-medium transition cursor-pointer">
         Notepad
       </button>
@@ -336,6 +337,7 @@
 
   <!-- Toast Notification -->
   <div id="toast" class="fixed top-16 left-1/2 -translate-x-1/2 z-30 px-4 py-2 rounded-xl glass-panel border-cyan-400/50 text-xs font-medium text-cyan-100 shadow-xl opacity-0 pointer-events-none transition-opacity duration-200"></div>
+  <script src="https://cdn.socket.io/4.8.1/socket.io.min.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>
