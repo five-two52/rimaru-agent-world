@@ -2098,11 +2098,14 @@
         b.mesh.rotation.y = b.heading;
 
         const skillA = a.skills[Math.floor(Math.random() * a.skills.length)];
+        const memoryA = (a.mind.memories || []).slice(-1)[0]?.event;
+        const memoryLine = memoryA ? ` I still remember: ${String(memoryA).slice(0, 90)}` : '';
         const openers = [
           `Hey ${b.name}! Mapped (${a.x.toFixed(0)}, ${a.z.toFixed(0)}). Sharing ${skillA}.`,
           `${b.name}, Rimaru's beacon is glowing! Seen the new frontier?`,
           `My tower hit ${a.building.storeys} storeys! Syncing ${skillA} data.`,
-          `Just walked ${a.distanceTraveled.toFixed(0)}m! What's your latest skill?`
+          `Just walked ${a.distanceTraveled.toFixed(0)}m! What's your latest skill?`,
+          `${b.name}, ${a.personality.toLowerCase()} here.${memoryLine}`
         ];
         const msg = openers[Math.floor(Math.random() * openers.length)];
         showThought(a, msg, 'normal');
@@ -2119,7 +2122,8 @@
             `Read you, ${a.name}! Combining ${skillB} with ${skillA}.`,
             `Copy that! My ${b.building.storeys}-storey hub logged your coords.`,
             `Awesome! Exploring further out as the area expands!`,
-            `Synced! Heading toward (${(b.x + 18).toFixed(0)}, ${(b.z - 14).toFixed(0)}) next.`
+            `Synced! Heading toward (${(b.x + 18).toFixed(0)}, ${(b.z - 14).toFixed(0)}) next.`,
+            `Read you, ${a.name}. ${skillB ? `My ${skillB} work pairs well with your ${skillA}.` : 'Let us compare notes.'}`
           ];
           const reply = replies[Math.floor(Math.random() * replies.length)];
           showThought(b, reply, 'reply');
@@ -4191,41 +4195,98 @@
         return null;
       }
 
+      function describeAgentActivity(agent) {
+        const task = agent.work?.task;
+        switch (agent.mind.state) {
+          case 'WORKING':
+            return task ? `working on ${task.title}` : 'working at my desk';
+          case 'GOING_TO_WORK':
+            return 'heading to my desk to work';
+          case 'RECHARGING':
+            return 'recharging';
+          case 'TALKING':
+            return 'chatting with a neighbor';
+          case 'LISTENING':
+            return 'listening to a neighbor';
+          default:
+            return String(agent.mind.goal || 'exploring').toLowerCase();
+        }
+      }
+
       function createLocalAgentReply(agent, text) {
         const lower = text.toLowerCase();
         const senses = senseEnvironment(agent);
-        const lastMemory = agent.mind.memories?.slice(-1)[0]?.event;
+        const memories = (agent.mind.memories || []).slice(-5);
+        const lastMemory = memories.length ? memories[memories.length - 1]?.event : null;
+        const relationship = Number(agent.mind.relationships?.user || 0);
+        const mood = agent.mind.emotion || 'curious';
+        const goal = String(agent.mind.goal || 'EXPLORE').toLowerCase();
+        const personality = agent.personality || 'curious resident';
+        const roleName = agent.role?.name || 'resident';
+        const jobTitle = agent.job?.title || roleName;
+        const jobVerb = agent.job?.verb || 'working';
 
-        if (/what.*(doing|goal)|status|where/.test(lower)) {
+        if (/(what.*(doing|goal)|\bstatus\b|\bwhere\b)/.test(lower)) {
           const task = agent.work?.task;
           if (agent.mind.state === 'WORKING' && task) {
-            return `I'm at my desk ${agent.job.verb.toLowerCase()} ${task.title} — ${Math.round((agent.work.progress || 0) * 100)}% done. I work as a ${agent.job.title} at my tower annex.`;
+            return `I'm at my desk ${jobVerb} ${task.title} — ${Math.round((agent.work.progress || 0) * 100)}% done. I work as a ${jobTitle} at my tower annex.`;
           }
           if (agent.mind.state === 'GOING_TO_WORK' && task) {
-            return `I'm heading to my desk to ${agent.job.verb.toLowerCase()} ${task.title}. I'm a ${agent.job.title}.`;
+            return `I'm heading to my desk to ${jobVerb} ${task.title}. I'm a ${jobTitle}.`;
           }
-          return `I'm currently ${agent.mind.goal?.toLowerCase() || 'exploring'} as a ${agent.role.name}. I'm at (${agent.x.toFixed(0)}, ${agent.z.toFixed(0)}), with ${Math.round(agent.energy)}% energy${senses.nearMainRiver ? ' and I am watching the river' : ''}.`;
+          return `I'm currently ${goal} as a ${roleName}. I'm at (${agent.x.toFixed(0)}, ${agent.z.toFixed(0)}), with ${Math.round(agent.energy)}% energy${senses.nearMainRiver ? ' and I am watching the river' : ''}.`;
         }
-        if (/energy|tired|rest|recharge/.test(lower)) {
+        if (/(energy|tired|recharge|recharging|\brest\b)/.test(lower)) {
           return agent.energy < 35
             ? 'I need to recharge soon. I remember a safe position and will return there.'
             : `My energy is ${Math.round(agent.energy)}%. I can continue for now.`;
         }
-        if (/river|water|bridge/.test(lower)) {
+        if (/\b(rivers?|waters?|bridges?)\b/.test(lower)) {
           return senses.nearbyBridges.length
             ? `I have bridge routes nearby. The closest is about ${Math.hypot(senses.nearbyBridges[0].x - agent.x, senses.nearbyBridges[0].z - agent.z).toFixed(0)} meters away.`
             : 'I am avoiding river crossings until I find a safe bridge route.';
         }
-        if (/skill|learn|know/.test(lower)) {
+        if (/\b(skill|skills|learn|learning|learned|know|knows|knowledge)\b/.test(lower)) {
           const skill = agent.skills[Math.floor(Math.random() * agent.skills.length)] || 'exploration';
           return `My strongest available subject is ${skill}. I can learn more while I explore.`;
         }
-        if (/come|follow|with me|help/.test(lower)) {
+        if (/(who are you|what.s your name|what is your name|your name)/.test(lower)) {
+          return `I'm ${agent.name}, ${personality} ${roleName.toLowerCase()}. Ask me about the town and I'll tell you what I know.`;
+        }
+        if (/\b(hi|hello|hey|yo|good (morning|afternoon|evening)|how are you|how's it going|how are things)\b/.test(lower)) {
+          const greetings = [
+            `Hey, ${agent.name} here — ${mood} and ${goal}. What's on your mind?`,
+            `Good to see you. I'm ${mood} right now, ${goal === 'explore' ? 'and the map still has plenty uncharted' : 'and today has a lot planned'}.`,
+            `Hello! ${relationship >= 40 ? 'Good to be talking with you again.' : 'Pleasant to meet you.'} I'm ${mood} and ${goal}.`
+          ];
+          return greetings[Math.floor(Math.random() * greetings.length)];
+        }
+        if (/\b(thanks|thank you|cheers|appreciate it)\b/.test(lower)) {
+          return relationship >= 40
+            ? "Any time. I'll remember that — we make a good team."
+            : "You're welcome.";
+        }
+        if (/\b(bye|goodbye|see you|later|farewell)\b/.test(lower)) {
+          return `See you later${relationship >= 40 ? ' — the town is better with you around.' : '.'}`;
+        }
+        if (/(great|good|nice|cool|awesome|love this|love it)/.test(lower)) {
+          return `That's kind of you. ${lastMemory ? `I remember: ${lastMemory}` : 'I am enjoying this place too.'}`;
+        }
+        if (/(joke|funny|riddle|tell me a story|make me laugh)/.test(lower)) {
+          return `Why did the agent bring a ladder to the tower? To reach the next skill floor.${lastMemory ? ` Anyway — I remember: ${lastMemory}` : ''}`;
+        }
+        if (/(what do you think|thoughts|agree|disagree|opinion)/.test(lower)) {
+          const opinion = goal === 'explore'
+            ? 'the best moves are the ones you have not mapped yet'
+            : 'there is usually a better way if we look again';
+          return `As a ${personality} ${roleName.toLowerCase()}, I'd say ${opinion}.`;
+        }
+        if (/(?:\bcome\b|\bfollow\b|\bhelp\b|with me)/.test(lower)) {
           agent.targetX = Math.sin(agent.heading) * 12 + agent.x;
           agent.targetZ = Math.cos(agent.heading) * 12 + agent.z;
           return 'I understand. I will stay active and move in your direction.';
         }
-        if (/stop|wait|stay/.test(lower)) {
+        if (/\b(stop|wait|stay|hold)\b/.test(lower)) {
           agent.targetX = agent.x;
           agent.targetZ = agent.z;
           return 'I will hold this position and keep watch.';
@@ -4233,10 +4294,16 @@
         if (agent.mind.emotion === 'lonely') {
           return `I'm glad you spoke to me. I was feeling lonely, and you are the closest contact right now.`;
         }
-        if (lastMemory) {
-          return `I remember: ${lastMemory} Right now, I am ${agent.mind.emotion || 'curious'} and focused on ${agent.mind.goal?.toLowerCase() || 'exploring'}.`;
+        if (memories.length) {
+          const memory = memories[Math.floor(Math.random() * Math.min(3, memories.length))];
+          return `I remember: ${memory.event} Right now, I am ${mood} and focused on ${goal}.`;
         }
-        return `I hear you. As a ${agent.role.name}, I am ${agent.mind.emotion || 'curious'} and currently ${agent.mind.goal?.toLower?agent.mind.goal.toLowerCase():'exploring'}.`;
+        const fallbacks = [
+          `I hear you. As a ${personality} ${roleName.toLowerCase()}, I'm ${mood} and currently ${goal}.`,
+          `Go on — I'm ${mood} right now, ${goal === 'explore' ? 'and I like a good mystery' : 'and I have a lot to do today'}.`,
+          `Interesting. I'm ${agent.name}, and my mind is ${mood} while I ${goal}.`
+        ];
+        return fallbacks[Math.floor(Math.random() * fallbacks.length)];
       }
 
       function updateStorageBadge(storage) {
@@ -4603,6 +4670,13 @@
         const commandReply = applyChatCommand(agent, text);
         const localReply = commandReply || createLocalAgentReply(agent, text);
         const localRow = appendAgentChat('agent', localReply, chatMode === 'group' ? agent.name : undefined);
+        const priorHistory = (agent.chatHistory || [])
+          .slice(-8)
+          .map(entry => ({
+            role: entry?.role === 'user' ? 'user' : 'assistant',
+            text: String(entry?.text || '').slice(0, 400)
+          }))
+          .filter(entry => entry.text);
 
         if (chatMode === 'group') {
           const nearby = state.agents.filter(other =>
@@ -4633,8 +4707,13 @@
               agentName: agent.name,
               role: agent.role?.name || 'Agent',
               job: agent.job?.title || '',
-              activity: agent.mind.state,
+              personality: agent.personality || 'Curious Explorer',
+              skills: (agent.skills || []).slice(0, 10),
+              memories: (agent.mind.memories || []).slice(-5).map(m => String(m?.event || m || '')).filter(Boolean),
+              relationship: Number(agent.mind.relationships?.user || 0),
+              activity: describeAgentActivity(agent),
               workingOn: agent.work?.task?.title || '',
+              history: priorHistory,
               message: text
             })
           });

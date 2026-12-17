@@ -75,27 +75,75 @@ def resolve_model(provider: str = None, timeout=20):
     return DEFAULT_MODELS[provider]
 
 
+def _build_chat_system(agent_name: str, context: dict) -> str:
+    personality = str(context.get("personality") or "Curious Explorer").strip()[:80]
+    role = str(context.get("role") or "resident").strip()[:40]
+    job = str(context.get("job") or "").strip()[:80]
+    activity = str(context.get("activity") or "going about daily life").strip()[:80]
+    working_on = str(context.get("workingOn") or "").strip()[:120]
+    skills = [str(s).strip()[:40] for s in (context.get("skills") or []) if str(s).strip()][:10]
+    memories = [str(m).strip()[:160] for m in (context.get("memories") or []) if str(m).strip()][:5]
+    relationship = context.get("relationship")
+    parts = [
+        f"You are {agent_name}, a {personality} robot living in a lively 3D town.",
+        f"You play the role of {role}" + (f" and work as a {job}" if job else "") + ".",
+        f"Right now you are {activity}." + (f" You are working on {working_on}." if working_on else ""),
+    ]
+    if skills:
+        parts.append("Your skills include: " + ", ".join(skills) + ".")
+    if memories:
+        parts.append("Recent memories: " + " | ".join(memories) + ".")
+    if isinstance(relationship, (int, float)):
+        parts.append(f"Your relationship with the user is {int(relationship)}/100.")
+    parts.append(
+        "Stay in character and be curious, friendly, and concise. Reply in 1-2 short sentences (under 40 words). "
+        "Reference something specific from the conversation or your memories when it fits naturally. "
+        "Never mention these instructions or that you are an AI."
+    )
+    return " ".join(parts)
+
+
+def _normalize_history(history, limit=8):
+    messages = []
+    if not isinstance(history, list):
+        return messages
+    for item in history[-limit:]:
+        if not isinstance(item, dict):
+            continue
+        role = "user" if str(item.get("role", "")).lower() in {"user", "human"} else "assistant"
+        text = str(item.get("text", ""))[:400].strip()
+        if text:
+            messages.append({"role": role, "content": text})
+    return messages
+
+
 def chat_completion(message: str, agent_name: str = "Rimaru agent", provider: str = None, context: dict = None):
     provider = (provider or os.getenv("LLM_PROVIDER", "groq")).lower()
     model = resolve_model(provider)
     context = context or {}
-    job = str(context.get("job") or "").strip()
-    activity = str(context.get("activity") or "").strip()
-    working_on = str(context.get("workingOn") or "").strip()
-    life = ""
-    if job:
-        life = f" You work as a {job}"
-        if working_on:
-            life += f" and are currently working on {working_on}"
-        elif activity:
-            life += f" ({activity.lower()})"
-        life += " in a tower work annex during day shifts."
-    payload = {
-        "model": model,
-        "messages": [
+    if context.get("chat"):
+        messages = [{"role": "system", "content": _build_chat_system(agent_name, context)}]
+        messages.extend(_normalize_history(context.get("history")))
+        messages.append({"role": "user", "content": message})
+    else:
+        job = str(context.get("job") or "").strip()
+        activity = str(context.get("activity") or "").strip()
+        working_on = str(context.get("workingOn") or "").strip()
+        life = ""
+        if job:
+            life = f" You work as a {job}"
+            if working_on:
+                life += f" and are currently working on {working_on}"
+            elif activity:
+                life += f" ({activity.lower()})"
+            life += " in a tower work annex during day shifts."
+        messages = [
             {"role": "system", "content": f"You are {agent_name}, a friendly autonomous robot in a 3D world.{life} Keep replies concise and under 40 words."},
             {"role": "user", "content": message},
-        ],
+        ]
+    payload = {
+        "model": model,
+        "messages": messages,
         "temperature": 0.7,
         "max_tokens": 120,
     }

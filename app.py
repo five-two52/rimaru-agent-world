@@ -780,11 +780,36 @@ def api_chat():
     if any(term in message.lower() for term in BLOCKED_CHAT_TERMS):
         return jsonify({"error": "Message contains a blocked pattern"}), 400
 
+    raw_history = payload.get("history")
+    history = []
+    if isinstance(raw_history, list):
+        for item in raw_history[-8:]:
+            if not isinstance(item, dict):
+                continue
+            role = "user" if str(item.get("role", "")).lower() in {"user", "human"} else "assistant"
+            text = str(item.get("text", ""))[:400].strip()
+            if text:
+                history.append({"role": role, "text": text})
+    raw_skills = payload.get("skills")
+    skills = [str(s).strip()[:40] for s in raw_skills if isinstance(raw_skills, list) and isinstance(s, str) and s.strip()][:10]
+    raw_memories = payload.get("memories")
+    memories = [str(m).strip()[:160] for m in raw_memories if isinstance(raw_memories, list) and isinstance(m, str) and m.strip()][:5]
+    try:
+        relationship = max(-100, min(100, float(payload.get("relationship") or 0)))
+    except (TypeError, ValueError):
+        relationship = 0
+
     context = {
+        "chat": True,
         "role": str(payload.get("role", "")).strip()[:40],
         "job": str(payload.get("job", "")).strip()[:80],
-        "activity": str(payload.get("activity", "")).strip()[:40],
+        "activity": str(payload.get("activity", "")).strip()[:80],
         "workingOn": str(payload.get("workingOn", "")).strip()[:120],
+        "personality": str(payload.get("personality", "")).strip()[:80],
+        "skills": skills,
+        "memories": memories,
+        "relationship": relationship,
+        "history": history,
     }
     try:
         result = chat_completion(message, agent_name, provider, context=context)
