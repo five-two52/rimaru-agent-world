@@ -139,7 +139,8 @@
           feed: [],
           seen: new Set(),
           timer: 0,
-          lastAgentAction: 0
+          lastAgentAction: 0,
+          coordBlockedUntil: 0
         },
         pollInFlight: false,
         lastPresencePublish: 0,
@@ -4825,22 +4826,29 @@
           targetAgentId: String(payload.targetAgentId || '').slice(0, 120),
           at: Date.now() / 1000
         };
-        applyCoordEntry(entry);
         try {
           if (state.multiplayerSocket?.connected) {
             state.multiplayerSocket.emit('room-coord', { roomId: state.roomId, ...entry });
           } else if (state.pollLive) {
-            await fetch(`/api/room/${encodeURIComponent(state.roomId)}/coord`, {
+            const response = await fetch(`/api/room/${encodeURIComponent(state.roomId)}/coord`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify(entry)
             });
+            if (response.ok) {
+              const data = await response.json().catch(() => null);
+              if (data && data.entry && data.entry.id) applyCoordEntry(data.entry);
+              return data && data.entry ? data.entry : entry;
+            }
+            if (response.status === 429) state.team.coordBlockedUntil = Date.now() + 5000;
+            return null;
           }
         } catch (_) {}
-        return entry;
+        return null;
       }
 
       function claimPendingAssignments(now) {
+        if (now < (state.team.coordBlockedUntil || 0)) return;
         for (const agent of state.agents) {
           if (agent.isPlayer || agent.coord?.status !== 'assigned') continue;
           const thread = state.team.threads.get(agent.coord.threadId);
@@ -4888,6 +4896,7 @@
         if (state.team.timer < 1) return;
         state.team.timer = 0;
         const now = Date.now();
+        if (now < (state.team.coordBlockedUntil || 0)) return;
         resolveThreads(now);
         claimPendingAssignments(now);
         if (now - state.team.lastAgentAction < COORD_COOLDOWN_MS) return;
