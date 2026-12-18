@@ -140,7 +140,8 @@
           seen: new Set(),
           timer: 0,
           lastAgentAction: 0,
-          coordBlockedUntil: 0
+          coordBlockedUntil: 0,
+          tasks: new Map()
         },
         pollInFlight: false,
         lastPresencePublish: 0,
@@ -2471,6 +2472,26 @@
         agent.mind.memories = agent.mind.memories.slice(-20);
         playChime(task.kind === 'code' ? 720 : 800, 0.1, 'triangle');
 
+        // Report completion to the team coordination feed for user-assigned tasks.
+        const userTask = [...state.team.tasks.values()].find(t => t.targetAgentId === agent.id && t.status !== 'done' && t.threadId);
+        if (userTask) {
+          userTask.status = 'done';
+          userTask.progress = 1;
+          userTask.result = task.kind === 'code' ? `${task.project}: ${task.feature}` : (task.kind === 'survey' ? `Survey ${task.title} complete` : task.fact);
+          postCoord({
+            kind: 'done',
+            threadId: userTask.threadId,
+            agentId: agent.id,
+            targetAgentId: userTask.leadId || '',
+            text: userTask.result,
+            targetX: agent.x,
+            targetZ: agent.z,
+            place: agent.building?.name || ''
+          }, agent);
+          renderTasks();
+          renderTeamPanel();
+        }
+
         if (isWorkBlock() && agent.energy > 30 && agent.mind.state === 'WORKING') {
           work.task = pickWorkTask(agent);
           showThought(agent, `Next up: ${work.task.title}`, 'normal');
@@ -2488,6 +2509,22 @@
         work.progress = Math.min(1, (work.progress || 0) + dt / Math.max(4, work.task.duration));
         agent.energy = Math.max(0, agent.energy - dt * 1.5);
         agent.credits += dt * 0.5;
+
+        const userTask = [...state.team.tasks.values()].find(t => t.targetAgentId === agent.id && t.status !== 'done' && t.threadId);
+        if (userTask && work.task && userTask.progress !== work.progress) {
+          userTask.progress = work.progress;
+          postCoord({
+            kind: 'progress',
+            threadId: userTask.threadId,
+            agentId: agent.id,
+            targetAgentId: userTask.leadId || '',
+            text: `Working on ${work.task.title} — ${Math.round(work.progress * 100)}%`,
+            progress: work.progress,
+            targetX: agent.x,
+            targetZ: agent.z
+          }, agent);
+          renderTasks();
+        }
 
         const limbs = agent.mesh.userData.limbs;
         if (limbs) {
@@ -4703,7 +4740,7 @@
           ((b.mind?.confidence || 0) - (a.mind?.confidence || 0)) || String(a.id).localeCompare(String(b.id))
         )[0];
         const peers = candidates.filter(agent => agent.id !== lead.id);
-        const target = mission || chooseCoordTarget(task);
+        const target = mission || (typeof state !== 'undefined' ? chooseCoordTarget(task) : { x: 0, z: 0, place: 'sector (0, 0)' });
         if (!peers.length) return { type: 'handled', threadId: newId(), leadId: lead.id, task, mission: target };
         const peer = peers.slice().sort((a, b) =>
           Math.hypot(a.x - lead.x, a.z - lead.z) - Math.hypot(b.x - lead.x, b.z - lead.z)
@@ -5043,6 +5080,8 @@
             feedEl.appendChild(row);
           }
         }
+        populateTaskTargetSelect();
+        renderTasks();
       }
 
       function applyCoordEntry(entry) {
@@ -5183,6 +5222,8 @@
           }
         }
 
+        applyUserTaskCoord(entry);
+
         if (isTeamPanelVisible()) renderTeamPanel();
       }
 
@@ -5203,6 +5244,7 @@
           threadId: String(payload.threadId || '').slice(0, 120),
           agentId: isAgent ? actor.id : (payload.agentId || ''),
           targetAgentId: String(payload.targetAgentId || '').slice(0, 120),
+          taskType: payload.taskType || null,
           at: Date.now() / 1000
         };
         const tx = coordNum(payload.targetX);
@@ -5434,6 +5476,153 @@
         }
         state.team.lastAgentAction = now;
         renderTeamPanel();
+      }
+
+      function createUserTask({ title, type, targetAgentId, threadId } = {}) {
+        if (!title || !type || !targetAgentId || !threadId) return null;
+        const now = Date.now();
+        const agent = state.agents.find(a => a.id === targetAgentId);
+        if (!agent || agent.isPlayer) return null;
+        const taskId = `task-${threadId}`;
+        const task = {
+          id: taskId,
+          title,
+          type,
+          targetAgentId,
+          leadId: state.userId,
+          status: 'assigned',
+          createdAt: now,
+          deadline: now + 300000,
+          progress: 0,
+          result: null,
+          threadId
+        };
+        state.team.tasks.set(taskId, task);
+
+        agent.work = agent.work || { status: 'idle', progress: 0, task: null };
+        agent.work.task = { kind: type, title, duration: type === 'survey' || type === 'patrol' ? 20 : 16 + Math.random() * 14 };
+        agent.work.status = 'assigned';
+
+        if (type === 'code' || type === 'research' || type === 'test' || type === 'review') {
+          agent.mind.goal = 'WORK';
+          agent.mind.state = 'GOING_TO_WORK';
+          agent.sleeping = false;
+          beginGoingToWork(agent, true);
+        } else if (type === 'survey' || type === 'patrol') {
+          agent.mind.goal = 'EXPLORE';
+          agent.mind.state = 'EXPLORING';
+          agent.sleeping = false;
+          const angle = Math.random() * Math.PI * 2;
+          const r = 15 + Math.random() * 30;
+          agent.targetX = Math.cos(angle) * r;
+          agent.targetZ = Math.sin(angle) * r;
+          agent.pathQueue = [];
+          agent.pathTargetKey = '';
+          refreshAgentPath(agent);
+        }
+
+        showThought(agent, `New task: ${title} (${type}).`, 'normal');
+        addNote('task', `${agent.name} assigned "${title}" (${type}) by you.`);
+        renderTasks();
+        renderTeamPanel();
+        return task;
+      }
+
+      function populateTaskTargetSelect() {
+        const select = document.getElementById('task-target');
+        if (!select) return;
+        const hasSelection = select.value;
+        select.innerHTML = '<option value="">Choose agent</option>';
+        for (const agent of state.agents) {
+          if (agent.isPlayer) continue;
+          const busy = agent.coord?.status === 'assigned' || agent.coord?.status === 'claimed' || agent.coord?.status === 'working';
+          const option = document.createElement('option');
+          option.value = agent.id;
+          option.textContent = `${agent.name} (${agent.role?.name || 'Agent'})${busy ? ' · busy' : ''}`;
+          option.disabled = busy;
+          select.appendChild(option);
+        }
+        if (hasSelection) select.value = hasSelection;
+      }
+
+      function renderTasks() {
+        const list = document.getElementById('task-list');
+        if (!list) return;
+        list.textContent = '';
+        const tasks = [...state.team.tasks.values()].filter(t => t.status !== 'done').slice(-8);
+        if (!tasks.length) {
+          const empty = document.createElement('div');
+          empty.className = 'text-[9px] text-slate-500';
+          empty.textContent = 'No active tasks.';
+          list.appendChild(empty);
+          return;
+        }
+        for (const task of tasks) {
+          const agent = state.agents.find(a => a.id === task.targetAgentId);
+          const row = document.createElement('div');
+          row.className = 'rounded-lg border border-slate-700/60 bg-slate-900/60 px-2 py-1.5 text-[9px]';
+          const pct = Math.round((task.progress || 0) * 100);
+          row.innerHTML = `
+            <div class="font-semibold text-slate-200">${escapeHtml(task.title)}</div>
+            <div class="flex items-center gap-1 text-[8px] text-slate-400">
+              <span class="px-1 rounded bg-slate-800/60 border border-slate-600/50">${task.type}</span>
+              <span>${agent?.name || '?'}</span>
+              <span>· ${pct}%</span>
+              <span>· ${task.status}</span>
+            </div>
+          `;
+          list.appendChild(row);
+        }
+      }
+
+      function applyUserTaskCoord(entry) {
+        if (!entry || !entry.threadId) return;
+        const taskId = `task-${entry.threadId}`;
+        let task = state.team.tasks.get(taskId);
+        const agent = entry.agentId ? state.agents.find(a => a.id === entry.agentId) : null;
+        const target = entry.targetAgentId ? state.agents.find(a => a.id === entry.targetAgentId) : null;
+
+        if (entry.kind === 'assign') {
+          if (task && task.status === 'done') return;
+          const alreadyLocal = !!task;
+          if (!alreadyLocal) {
+            task = {
+              id: taskId,
+              title: entry.text,
+              type: entry.taskType || 'code',
+              targetAgentId: entry.agentId || '',
+              leadId: entry.userId || state.userId,
+              status: 'assigned',
+              createdAt: entry.at ? entry.at * 1000 : Date.now(),
+              deadline: Date.now() + 300000,
+              progress: 0,
+              result: null,
+              threadId: entry.threadId
+            };
+            state.team.tasks.set(taskId, task);
+          }
+          if (target && !alreadyLocal) {
+            target.work = target.work || { status: 'idle', progress: 0, task: null };
+            target.work.task = { kind: task.type, title: entry.text, duration: 16 + Math.random() * 14 };
+            target.work.status = 'assigned';
+          }
+          renderTasks();
+          renderTeamPanel();
+        } else if (entry.kind === 'claim') {
+          if (task) { task.status = 'active'; task.lastAt = Date.now(); }
+          if (agent) { agent.work = agent.work || { status: 'idle', progress: 0, task: null }; agent.work.status = 'active'; }
+          renderTasks();
+          renderTeamPanel();
+        } else if (entry.kind === 'progress') {
+          if (task) { task.status = 'active'; task.lastAt = Date.now(); if (entry.progress !== undefined) task.progress = entry.progress; }
+          renderTasks();
+          renderTeamPanel();
+        } else if (entry.kind === 'done') {
+          if (task) { task.status = 'done'; task.lastAt = Date.now(); task.result = entry.text; task.progress = 1; }
+          if (agent) { agent.work = agent.work || { status: 'idle', progress: 0, task: null }; agent.work.status = 'done'; agent.work.task = null; }
+          renderTasks();
+          renderTeamPanel();
+        }
       }
 
       function appendAgentChat(role, text, label) {
@@ -6171,6 +6360,38 @@
         if (input) input.value = '';
         postCoord({ kind: 'team', text });
         handleTeamRequest(text);
+      });
+
+      document.getElementById('form-task')?.addEventListener('submit', (event) => {
+        event.preventDefault();
+        const titleInput = document.getElementById('task-title');
+        const typeSelect = document.getElementById('task-type');
+        const targetSelect = document.getElementById('task-target');
+        const submitBtn = document.getElementById('btn-task-submit');
+        const title = titleInput?.value.trim();
+        const type = typeSelect?.value || 'code';
+        const targetAgentId = targetSelect?.value || '';
+        if (!title || !targetAgentId) return;
+        const agent = state.agents.find(a => a.id === targetAgentId);
+        if (!agent || agent.isPlayer) return;
+        const threadId = coordId();
+        const mission = chooseCoordTarget(title);
+        const payload = {
+          kind: 'assign',
+          threadId,
+          agentId: state.userId,
+          targetAgentId,
+          text: title,
+          taskType: type,
+          targetX: mission.x,
+          targetZ: mission.z,
+          place: mission.place,
+          phase: 'travel'
+        };
+        postCoord(payload);
+        createUserTask({ title, type, targetAgentId, threadId });
+        if (titleInput) titleInput.value = '';
+        populateTaskTargetSelect();
       });
 
       document.querySelectorAll('.np-filter').forEach(btn => {

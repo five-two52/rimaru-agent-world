@@ -666,6 +666,7 @@ def publish_coord(room_id, user_id, name, payload):
         "targetZ": target_z,
         "place": re.sub(r"[\x00-\x1f<>]", "", str(payload.get("place") or "")).strip()[:80],
         "phase": re.sub(r"[^a-z-]", "", str(payload.get("phase") or "").lower())[:20],
+        "taskType": re.sub(r"[^a-z-]", "", str(payload.get("taskType") or "")).strip()[:20],
         "at": time.time(),
     }
     if not entry["text"]:
