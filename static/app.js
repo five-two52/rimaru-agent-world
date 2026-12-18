@@ -118,7 +118,7 @@
         notepad: [],
         agents: [],
         buildings: [],
-        artifacts: { research: [], code: [] },
+        artifacts: { research: [], code: [], pendingReview: [] },
         workStats: { tasks: 0, greetings: 0 },
         mesh: { nodes: [], nextNodeId: 1 },
         greetCooldowns: new Map(),
@@ -2439,7 +2439,7 @@
         const task = work.task;
         const artifactId = 'art_' + (state.nextArtifactId++);
         const nowIso = new Date().toISOString();
-        state.artifacts = state.artifacts || { research: [], code: [] };
+        state.artifacts = state.artifacts || { research: [], code: [], pendingReview: [] };
 
         if (task.kind === 'code') {
           const artifact = {
@@ -2452,13 +2452,20 @@
             feature: task.feature,
             commits: 2 + Math.floor(Math.random() * 10),
             lines: 80 + Math.floor(Math.random() * 420),
-            at: nowIso
+            at: nowIso,
+            status: 'pending_review'
           };
-          state.artifacts.code.push(artifact);
-          state.artifacts.code = state.artifacts.code.slice(-40);
+          state.artifacts.pendingReview.push(artifact);
+          state.artifacts.pendingReview = state.artifacts.pendingReview.slice(-40);
           agent.credits += 40;
-          addNote('work', `${agent.name} shipped ${artifact.title} (${artifact.lines} LOC): ${artifact.feature}.`);
-          showThought(agent, `Shipped ${artifact.title}! ${artifact.feature}.`, 'learning');
+          addNote('work', `${agent.name} submitted ${artifact.title} for review (${artifact.lines} LOC): ${artifact.feature}.`);
+          showThought(agent, `Submitted ${artifact.title} for review! ${artifact.feature}.`, 'learning');
+          // Find a reviewer (Scholar preferred)
+          const reviewers = state.agents.filter(a => !a.isPlayer && a.id !== agent.id && (a.role?.name === 'Scholar' || a.skillLevels?.['AI Planning'] >= 3));
+          if (reviewers.length > 0) {
+            const reviewer = reviewers[0];
+            showThought(reviewer, `Review requested: ${artifact.title}`, 'normal');
+          }
         } else if (task.kind === 'survey') {
           const sx = task.sector?.x || agent.x;
           const sz = task.sector?.z || agent.z;
@@ -2482,6 +2489,7 @@
           addNote('work', `${agent.name} filed ${artifact.title}: ${summary}`);
           showThought(agent, `Survey complete: ${summary}`, 'learning');
         } else {
+          // Research tasks go to pending review
           const artifact = {
             id: artifactId,
             type: 'research',
@@ -2490,15 +2498,16 @@
             topic: task.topic,
             title: task.title,
             summary: task.fact,
-            at: nowIso
+            at: nowIso,
+            status: 'pending_review'
           };
-          state.artifacts.research.push(artifact);
-          state.artifacts.research = state.artifacts.research.slice(-40);
+          state.artifacts.pendingReview.push(artifact);
+          state.artifacts.pendingReview = state.artifacts.pendingReview.slice(-40);
           if (task.topic && !agent.skills.includes(task.topic)) agent.skills.push(task.topic);
           agent.credits += 35;
           rebuildBuildingStoreys(agent.building, agent.skills.length + 1);
-          addNote('skill', `${agent.name} published "${artifact.title}": ${artifact.summary}`);
-          showThought(agent, `Published "${task.topic}"! ${task.fact}`, 'learning');
+          addNote('skill', `${agent.name} submitted "${artifact.title}" for peer review: ${artifact.summary}`);
+          showThought(agent, `Submitted "${task.topic}" for review! ${task.fact}`, 'learning');
         }
 
         // Remember the result and share it with the distributed mesh.
@@ -2778,6 +2787,24 @@
             </div>`).join('') : '<p class="text-[10px] text-slate-500">No code shipped yet — engineers commit during work shifts.</p>';
         }
 
+        // Pending Review section
+        const pendingEl = document.getElementById('work-pending-review');
+        if (pendingEl) {
+          const items = (state.artifacts.pendingReview || []).slice(-12).reverse();
+          pendingEl.innerHTML = items.length ? items.map(r => `
+            <div class="p-2 rounded-lg bg-slate-900/70 border border-amber-500/20">
+              <div class="flex items-center justify-between gap-1 flex-wrap">
+                <span class="text-[10px] font-semibold text-amber-300">${escapeHtml(r.title)}</span>
+                <span class="text-[9px] text-slate-500">${escapeHtml(r.author)}</span>
+              </div>
+              <p class="text-[10px] text-slate-300 leading-snug mt-0.5">${escapeHtml(r.summary || '')}</p>
+              <div class="flex items-center gap-1 mt-1">
+                <button class="px-1.5 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-300 text-[9px] border border-emerald-500/30" onclick="approveArtifact('${r.id}')">Approve</button>
+                <button class="px-1.5 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/35 text-rose-300 text-[9px] border border-rose-500/30" onclick="rejectArtifact('${r.id}')">Reject</button>
+              </div>
+            </div>`).join('') : '<p class="text-[10px] text-slate-500">No pending reviews — researchers and engineers submit work during shifts.</p>';
+        }
+
         const meshEl = document.getElementById('work-mesh');
         if (meshEl) {
           const nodes = (state.mesh && Array.isArray(state.mesh.nodes)) ? state.mesh.nodes : [];
@@ -2814,6 +2841,62 @@
         const followed = state.agents.find(a => a.id === state.followedAgentId);
         const followingYou = followed && followed.id === player.id;
         el.textContent = `You: ${Math.round(player.x)}, ${Math.round(player.z)} m` + (followingYou ? ' • following you' : '');
+      }
+
+      function approveArtifact(artifactId) {
+        const pending = state.artifacts?.pendingReview || [];
+        const idx = pending.findIndex(a => a.id === artifactId);
+        if (idx !== -1) {
+          const artifact = pending[idx];
+          artifact.status = 'approved';
+          artifact.reviewedBy = localStorage.getItem('rimaru_player_name') || 'Explorer';
+          artifact.reviewedAt = new Date().toISOString();
+          if (artifact.type === 'code') {
+            state.artifacts.code.push(artifact);
+            state.artifacts.code = state.artifacts.code.slice(-40);
+          } else if (artifact.type === 'research') {
+            state.artifacts.research.push(artifact);
+            state.artifacts.research = state.artifacts.research.slice(-40);
+          }
+          pending.splice(idx, 1);
+          addNote('work', `You approved "${artifact.title}" — moved to ${artifact.type} archive.`);
+          if (state.workPanelVisible) renderWorkPanel();
+          postCoord({ kind: 'review', artifactId, text: 'approve', agentId: state.userId });
+        }
+      }
+
+      function rejectArtifact(artifactId) {
+        const pending = state.artifacts?.pendingReview || [];
+        const idx = pending.findIndex(a => a.id === artifactId);
+        if (idx !== -1) {
+          const artifact = pending[idx];
+          pending.splice(idx, 1);
+          addNote('work', `You rejected "${artifact.title}" — discarded.`);
+          if (state.workPanelVisible) renderWorkPanel();
+          postCoord({ kind: 'review', artifactId, text: 'reject', agentId: state.userId });
+        }
+      }
+
+      function reviewThread(threadId, decision) {
+        const thread = state.team.threads.get(threadId);
+        if (!thread || thread.status !== 'done' || thread.reviewDecision) return;
+        if (decision === 'reopen') {
+          thread.status = 'active';
+          thread.arrivedAt = 0;
+          thread.resolveAt = Date.now() + COORD_RESOLVE_MS;
+          thread.result = null;
+          thread.reviewDecision = 'reopen';
+          thread.reviewedAt = Date.now();
+          postCoord({ kind: 'review', threadId, text: 'reopen', agentId: state.userId });
+          addNote('world', `You reopened thread: ${thread.task}`);
+        } else {
+          thread.status = 'reviewed';
+          thread.reviewDecision = 'accept';
+          thread.reviewedAt = Date.now();
+          postCoord({ kind: 'review', threadId, text: 'accept', agentId: state.userId });
+          addNote('world', `You accepted completion of: ${thread.task}`);
+        }
+        renderTeamPanel();
       }
 
       function drawMinimap() {
@@ -5110,6 +5193,40 @@
             threadsEl.appendChild(row);
           }
         }
+        // Done threads awaiting review
+        const doneThreads = [...state.team.threads.values()].filter(t => t.status === 'done' && !t.reviewDecision).slice(-4).reverse();
+        if (doneThreads.length) {
+          const divider = document.createElement('div');
+          divider.className = 'text-[9px] text-slate-500 border-t border-slate-700/50 pt-1 mb-1';
+          divider.textContent = 'Awaiting review';
+          threadsEl.appendChild(divider);
+          for (const thread of doneThreads) {
+            const row = document.createElement('div');
+            row.className = 'rounded-lg border border-emerald-500/20 bg-emerald-500/5 px-2 py-1.5 text-[10px]';
+            const head = document.createElement('div');
+            head.className = 'font-semibold text-emerald-200';
+            head.textContent = `done · ${thread.task}`;
+            const meta = document.createElement('div');
+            meta.className = 'text-[9px] text-slate-400';
+            const site = Number.isFinite(thread.x) && Number.isFinite(thread.z)
+              ? ` · ${thread.place || coordPlaceFor(thread.x, thread.z)}`
+              : '';
+            meta.textContent = `${agentLabel(thread.leadId)} → ${thread.peerId ? agentLabel(thread.peerId) : 'self'}${site} · ${thread.result || ''}`;
+            const actions = document.createElement('div');
+            actions.className = 'flex items-center gap-1 mt-1';
+            const acceptBtn = document.createElement('button');
+            acceptBtn.className = 'px-1.5 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-300 text-[9px] border border-emerald-500/30';
+            acceptBtn.textContent = 'Accept';
+            acceptBtn.onclick = () => reviewThread(thread.id, 'accept');
+            const reopenBtn = document.createElement('button');
+            reopenBtn.className = 'px-1.5 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/35 text-amber-300 text-[9px] border border-amber-500/30';
+            reopenBtn.textContent = 'Reopen';
+            reopenBtn.onclick = () => reviewThread(thread.id, 'reopen');
+            actions.append(acceptBtn, reopenBtn);
+            row.append(head, meta, actions);
+            threadsEl.appendChild(row);
+          }
+        }
         feedEl.textContent = '';
         const feed = state.team.feed.slice(-40).reverse();
         if (!feed.length) {
@@ -5275,6 +5392,61 @@
             thread.leadNotified = true;
             if (target && !target.isPlayer && target.id !== sender?.id) rememberCoordMemory(target, `Received a completion report: ${entry.text}`, 1);
           }
+        } else if (entry.kind === 'review' && threadId) {
+          // Lead reviews a completed thread: accept (archive) or reopen.
+          if (!thread || thread.status === 'done') {
+            if (thread) {
+              const decision = (entry.text || '').toLowerCase().includes('reopen') ? 'reopen' : 'accept';
+              if (decision === 'reopen') {
+                thread.status = 'active';
+                thread.arrivedAt = 0;
+                thread.resolveAt = now + COORD_RESOLVE_MS;
+                thread.result = null;
+                thread.reviewedAt = now;
+                thread.reviewDecision = 'reopen';
+                if (sender) setAgentCoord(sender, { threadId, status: 'working' });
+                if (target) setAgentCoord(target, { threadId, status: 'delegated' });
+                postCoord({ kind: 'progress', threadId, agentId: entry.agentId, targetAgentId: thread.leadId || '', text: 'Reopened for additional work.' }, sender);
+                addNote('world', `${sender?.name || 'Lead'} reopened thread: ${thread.task}`);
+              } else {
+                thread.status = 'reviewed';
+                thread.reviewedAt = now;
+                thread.reviewDecision = 'accept';
+                thread.reviewResult = entry.text;
+                if (sender) setAgentCoord(sender, { threadId, status: 'done' });
+                if (target) setAgentCoord(target, { threadId, status: 'done' });
+                addNote('world', `${sender?.name || 'Lead'} accepted completion of: ${thread.task}`);
+              }
+              renderTeamPanel();
+            }
+          }
+        } else if (entry.kind === 'review' && entry.artifactId) {
+          // Artifact review: approve (move to research/code) or reject (discard).
+          const artifactId = entry.artifactId;
+          const pending = state.artifacts?.pendingReview || [];
+          const idx = pending.findIndex(a => a.id === artifactId);
+          if (idx !== -1) {
+            const artifact = pending[idx];
+            const decision = (entry.text || '').toLowerCase().includes('reject') ? 'reject' : 'approve';
+            if (decision === 'approve') {
+              artifact.status = 'approved';
+              artifact.reviewedBy = entry.name;
+              artifact.reviewedAt = new Date().toISOString();
+              if (artifact.type === 'code') {
+                state.artifacts.code.push(artifact);
+                state.artifacts.code = state.artifacts.code.slice(-40);
+              } else if (artifact.type === 'research') {
+                state.artifacts.research.push(artifact);
+                state.artifacts.research = state.artifacts.research.slice(-40);
+              }
+              pending.splice(idx, 1);
+              addNote('work', `${entry.name} approved "${artifact.title}" — moved to ${artifact.type} archive.`);
+            } else {
+              pending.splice(idx, 1);
+              addNote('work', `${entry.name} rejected "${artifact.title}" — discarded.`);
+            }
+            if (state.workPanelVisible) renderWorkPanel();
+          }
         }
 
         applyUserTaskCoord(entry);
@@ -5389,8 +5561,51 @@
           if (thread.status === 'active' && hasSite && !thread.arrivedAt) {
             // En route: wait for arrival unless the travel budget runs out.
             if (thread.deadline && now > thread.deadline) {
+              // Re-delegate: find another free agent to take over instead of standing down.
+              const oldWorker = thread.peerId ? state.agents.find(a => a.id === thread.peerId) : null;
+              if (oldWorker) {
+                setAgentCoord(oldWorker, { threadId, status: 'done' });
+                rememberCoordMemory(oldWorker, `Stood down: ${thread.task} (never reached site)`, 1);
+              }
+              const activeIds = new Set();
+              for (const [tId, t] of state.team.threads) {
+                if (t.status === 'done') continue;
+                if (t.leadId) activeIds.add(t.leadId);
+                if (t.peerId) activeIds.add(t.peerId);
+              }
+              const candidates = coordCandidates(state.agents, activeIds);
+              const replacement = candidates.filter(a => a.id !== thread.leadId && a.id !== oldWorker?.id);
+              if (replacement.length > 0) {
+                const newWorker = replacement[0];
+                thread.peerId = newWorker.id;
+                thread.workerId = newWorker.id;
+                thread.status = 'assigned';
+                thread.arrivedAt = 0;
+                thread.resolveAt = 0;
+                const dist = Math.hypot(thread.x - newWorker.x, thread.z - newWorker.z);
+                const speed = Math.max(1.5, (newWorker.speed || 4.2) * (state.agentSpeedMult || 1));
+                thread.deadline = now + Math.max(30000, Math.min(180000, (dist / speed) * 2200 + 15000));
+                thread.lastAt = now;
+                setAgentCoord(newWorker, { threadId, task: thread.task, role: 'assignee', peerId: thread.leadId, status: 'assigned', claimPosted: true, phase: 'travel' });
+                postCoord({
+                  kind: 'assign',
+                  threadId,
+                  agentId: thread.leadId,
+                  targetAgentId: newWorker.id,
+                  text: `Re-delegated: ${thread.task}`,
+                  targetX: thread.x,
+                  targetZ: thread.z,
+                  place: thread.place || coordPlaceFor(thread.x, thread.z),
+                  phase: 'travel'
+                }, state.agents.find(a => a.id === thread.leadId));
+                addNote('world', `${thread.leadId ? state.agents.find(a => a.id === thread.leadId)?.name : 'Lead'} re-delegated "${thread.task}" to ${newWorker.name} after ${oldWorker?.name || 'assignee'} never reached the site.`);
+                ensureMissionMarker(thread);
+                renderTeamPanel();
+                continue;
+              }
+              // No replacement available — stand down.
               if (!lead) continue;
-              postCoord({ kind: 'done', threadId, agentId: lead.id, targetAgentId: thread.peerId || '', text: `Stood down: ${thread.task} (assignee never reached the site)` }, lead);
+              postCoord({ kind: 'done', threadId, agentId: lead.id, targetAgentId: thread.peerId || '', text: `Stood down: ${thread.task} (no one could reach the site)` }, lead);
               thread.status = 'done';
               thread.lastAt = now;
               setAgentCoord(lead, { threadId, status: 'done' });
@@ -6779,7 +6994,7 @@
           state.agents = [];
           state.buildings = [];
           state.greetCooldowns = new Map();
-          state.artifacts = { research: [], code: [] };
+          state.artifacts = { research: [], code: [], pendingReview: [] };
           state.workStats = { tasks: 0, greetings: 0 };
           state.nextArtifactId = 1;
           state.obstacles = [{ x: 0, z: 0, r: 7.4, type: 'Rimaru' }];

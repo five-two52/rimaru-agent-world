@@ -627,7 +627,7 @@ def publish_chat(room_id, user_id, name, message):
     return True
 
 
-COORD_KINDS = {"team", "assign", "claim", "progress", "done", "help"}
+COORD_KINDS = {"team", "assign", "claim", "progress", "done", "review", "help"}
 COORD_LIMIT = 200
 COORD_TTL = 600
 
