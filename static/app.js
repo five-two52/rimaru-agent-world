@@ -141,7 +141,8 @@
           timer: 0,
           lastAgentAction: 0,
           coordBlockedUntil: 0,
-          tasks: new Map()
+          tasks: new Map(),
+          lastCoordProgressAt: 0
         },
         pollInFlight: false,
         lastPresencePublish: 0,
@@ -2571,8 +2572,10 @@
         agent.credits += dt * 0.5;
 
         const userTask = [...state.team.tasks.values()].find(t => t.targetAgentId === agent.id && t.status !== 'done' && t.threadId);
-        if (userTask && work.task && userTask.progress !== work.progress) {
+        const nowMs = Date.now();
+        if (userTask && work.task && userTask.progress !== work.progress && nowMs > (state.team.lastCoordProgressAt || 0) + 1000) {
           userTask.progress = work.progress;
+          state.team.lastCoordProgressAt = nowMs;
           postCoord({
             kind: 'progress',
             threadId: userTask.threadId,
