@@ -110,6 +110,7 @@
         skyTime: 30,
         filter: 'all',
         followedAgentId: null,
+        navDebug: false,
         manualCam: false,
         povMode: false,
         panelOpen: true,
@@ -2969,6 +2970,32 @@
           minimapCtx.fill();
         }
 
+        // Agent navigation paths (debug overlay)
+        if (state.navDebug) {
+          let pathCount = 0;
+          for (const ag of state.agents) {
+            if (!ag.pathQueue || ag.pathQueue.length === 0) continue;
+            pathCount++;
+            minimapCtx.strokeStyle = ag.id === state.followedAgentId ? '#ffffff' : 'rgba(96, 165, 250, 0.55)';
+            minimapCtx.lineWidth = ag.id === state.followedAgentId ? 2 : 1;
+            minimapCtx.beginPath();
+            let first = true;
+            for (const wp of ag.pathQueue) {
+              const wx = half + wp.x * scale;
+              const wz = half + wp.z * scale;
+              if (first) { minimapCtx.moveTo(wx, wz); first = false; }
+              else minimapCtx.lineTo(wx, wz);
+            }
+            minimapCtx.stroke();
+            // target dot
+            const last = ag.pathQueue[ag.pathQueue.length - 1];
+            minimapCtx.fillStyle = '#fbbf24';
+            minimapCtx.beginPath();
+            minimapCtx.arc(half + last.x * scale, half + last.z * scale, 1.2, 0, Math.PI * 2);
+            minimapCtx.fill();
+          }
+        }
+
         // Player marker + coordinates
         const player = state.agents.find(a => a.isPlayer && a.playerId === state.userId);
         if (player) {
@@ -3130,6 +3157,14 @@
           agent.targetZ = pick.z;
           return;
         }
+        // 25% chance to head toward a landmark when landmarks exist.
+        if (state.megaLandmarks && state.megaLandmarks.length > 0 && Math.random() < 0.25) {
+          const landmark = state.megaLandmarks[Math.floor(Math.random() * state.megaLandmarks.length)];
+          agent.targetX = landmark.x + (Math.random() - 0.5) * 10;
+          agent.targetZ = landmark.z + (Math.random() - 0.5) * 10;
+          refreshAgentPath(agent);
+          return;
+        }
         const maxR = Math.max(22, state.worldRadius - 5);
         const angle = Math.random() * Math.PI * 2;
         const minTargetR = (agent.role && agent.role.name === 'Scout') ? maxR * 0.6 : 10;
@@ -3146,7 +3181,8 @@
         if (agent.pathTargetKey === targetKey && agent.pathQueue?.length) return;
         const path = astarPath(start, goal);
         agent.pathTargetKey = targetKey;
-        agent.pathQueue = path ? path.slice(1).map(cell => navCellToWorld(cell.cx, cell.cz)) : [];
+        const rawWaypoints = path ? path.slice(1).map(cell => navCellToWorld(cell.cx, cell.cz)) : [];
+        agent.pathQueue = smoothPath(rawWaypoints);
       }
 
       function normalizeAngle(a) {
@@ -3280,6 +3316,45 @@
         return null;
       }
 
+      // Path smoothing: remove intermediate waypoints when a straight line between
+      // two waypoints has a clear line of sight (no static obstacle in between).
+      function hasLineOfSight(x1, z1, x2, z2, step = 3) {
+        const dx = x2 - x1;
+        const dz = z2 - z1;
+        const dist = Math.hypot(dx, dz);
+        if (dist <= 0) return true;
+        const steps = Math.max(2, Math.ceil(dist / step));
+        const nx = dx / steps;
+        const nz = dz / steps;
+        for (let i = 1; i < steps; i++) {
+          const sx = x1 + nx * i;
+          const sz = z1 + nz * i;
+          for (const obs of nearbyObstacles(sx, sz, 6)) {
+            const obsDist = Math.hypot(sx - obs.x, sz - obs.z);
+            if (obsDist < obs.r + 1.0) return false;
+          }
+        }
+        return true;
+      }
+
+      function smoothPath(path) {
+        if (!path || path.length <= 2) return path;
+        const smoothed = [{ x: path[0].x, z: path[0].z }];
+        let currentIdx = 0;
+        while (currentIdx < path.length - 1) {
+          let furthest = currentIdx + 1;
+          for (let i = path.length - 1; i > currentIdx + 1; i--) {
+            if (hasLineOfSight(path[currentIdx].x, path[currentIdx].z, path[i].x, path[i].z)) {
+              furthest = i;
+              break;
+            }
+          }
+          smoothed.push({ x: path[furthest].x, z: path[furthest].z });
+          currentIdx = furthest;
+        }
+        return smoothed;
+      }
+
       const OBSTACLE_CELL_SIZE = 24;
       let obstacleGrid = new Map();
       let obstacleGridBuiltAt = 0;
@@ -3345,6 +3420,22 @@
             const cross = fx * oz - fz * ox;
             const urgency = Math.max(0, Math.min(1, (lookAhead - clearance) / lookAhead));
             avoidOffset += (cross >= 0 ? -1 : 1) * urgency * forwardDot * 0.9;
+          }
+        }
+
+        // 1b. Dynamic obstacle avoidance: steer around other nearby agents so they don't walk through each other.
+        const agentAvoidRange = 7.5;
+        for (const other of state.agents) {
+          if (other.id === ag.id || other.isPlayer) continue;
+          const ox = other.x - ag.x;
+          const oz = other.z - ag.z;
+          const dist = Math.hypot(ox, oz);
+          if (dist <= 0.01 || dist > agentAvoidRange) continue;
+          const forwardDot = (ox * fx + oz * fz) / dist;
+          if (forwardDot > 0.18) {
+            const cross = fx * oz - fz * ox;
+            const urgency = Math.max(0, Math.min(1, (agentAvoidRange - dist) / agentAvoidRange));
+            avoidOffset += (cross >= 0 ? -1 : 1) * urgency * forwardDot * 0.55;
           }
         }
         avoidOffset = Math.max(-1.0, Math.min(1.0, avoidOffset));
@@ -7211,6 +7302,13 @@
         panel.classList.toggle('hidden', !show);
         e.target.textContent = show ? 'Debug: On' : 'Debug: Off';
       });
+
+      const navDebugCheckbox = document.getElementById('chk-nav-debug');
+      if (navDebugCheckbox) {
+        navDebugCheckbox.addEventListener('change', (e) => {
+          state.navDebug = e.target.checked === true;
+        });
+      }
 
       document.getElementById('btn-stress-40').addEventListener('click', () => {
         let spawned = 0;
