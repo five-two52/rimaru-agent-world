@@ -7536,6 +7536,46 @@
         drawMinimap();
         connectMultiplayerRoom();
         refreshStorageStatus();
+
+        // Auto-connect to the LLM provider when API keys are configured so agents give valid responses.
+        async function autoConnectLlm() {
+          try {
+            const startedAt = performance.now();
+            const response = await fetch('/api/chat', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                provider: llmProviderState.provider,
+                agentName: 'Rimaru',
+                message: 'Reply with one short word: Ready.'
+              })
+            });
+            const data = await response.json();
+            if (!response.ok) throw new Error(data.detail || data.error || 'Provider test failed');
+            llmProviderState.circuitOpenUntil = 0;
+            neuralLink.connected = true;
+            neuralLink.testing = false;
+            setNeuralLinkEnabled(true);
+            updateLlmDiagnostics({
+              provider: llmProviderState.provider,
+              model: data.model || llmProviderState.model,
+              latency: Math.round(performance.now() - startedAt),
+              decision: 'Auto-connected: valid responses enabled'
+            });
+            const status = document.getElementById('llm-provider-status');
+            if (status) status.textContent = `${llmProviderState.provider} connected: ${data.model || llmProviderState.model || 'ready'}`;
+            showToast(`${llmProviderState.provider} provider auto-connected`);
+          } catch (error) {
+            neuralLink.connected = false;
+            neuralLink.testing = false;
+            setNeuralLinkEnabled(false);
+            llmProviderState.circuitOpenUntil = Date.now() + 60000;
+            const status = document.getElementById('llm-provider-status');
+            if (status) status.textContent = `${llmProviderState.provider} auto-connect failed — local fallback active`;
+          }
+        }
+        setTimeout(autoConnectLlm, 1500);
+
         requestAnimationFrame(animate);
       });
     })();
