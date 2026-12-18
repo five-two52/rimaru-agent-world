@@ -1539,6 +1539,7 @@
           energy: 75 + Math.random() * 25,
           credits: 20,
           skills: [startSkill.name],
+          skillLevels: { [startSkill.name]: 1 },
           knowledge: [],
           awareness: 0,
           selfConcept: 'A new mind in the shared mesh.',
@@ -1648,6 +1649,7 @@
           energy: 100,
           credits: 0,
           skills: ['Local Knowledge'],
+          skillLevels: { 'Local Knowledge': 1 },
           knowledge: [],
           awareness: 0,
           selfConcept: 'I am a local resident exploring the shared world.',
@@ -1812,6 +1814,7 @@
           energy: 85,
           credits: 8,
           skills: childSkills,
+          skillLevels: Object.fromEntries(childSkills.map(s => [s, 1])),
           mind: {
             goal: 'EXPLORE',
             lastThought: `Born from ${parent.name} — generation ${gen}.`,
@@ -2142,12 +2145,22 @@
 
           a.credits += 15;
           b.credits += 15;
-          const teachChance = (a.role && a.role.name === 'Scholar') ? 0.95 : 0.45;
-          if (!b.skills.includes(skillA) && Math.random() < teachChance) {
-            b.skills.push(skillA);
+          const teacherLevel = (a.skillLevels && a.skillLevels[skillA]) || 1;
+          const baseChance = (a.role && a.role.name === 'Scholar') ? 0.95 : 0.45;
+          const teachChance = Math.min(0.99, baseChance + (teacherLevel - 1) * 0.08);
+          const learnerLevels = b.skillLevels || {};
+          const learnerLevel = learnerLevels[skillA] || 0;
+          const canLearn = learnerLevel < 5;
+          if (canLearn && Math.random() < teachChance) {
+            const newLevel = Math.min(5, learnerLevel + 1);
+            learnerLevels[skillA] = newLevel;
+            b.skillLevels = learnerLevels;
+            if (learnerLevel === 0 && !b.skills.includes(skillA)) b.skills.push(skillA);
             b.credits += 20;
-            rebuildBuildingStoreys(b.building, b.skills.length + 1);
-            addNote('skill', `${b.name} learned [${skillA}] from ${a.name} (+20 cr)! Tower grew to ${b.building.storeys}F.`);
+            const totalLevels = Object.values(learnerLevels).reduce((sum, lvl) => sum + lvl, 0);
+            rebuildBuildingStoreys(b.building, Math.max(1, totalLevels));
+            const levelLine = learnerLevel === 0 ? `learned [${skillA}] L1` : `[${skillA}] L${learnerLevel} → L${newLevel}`;
+            addNote('skill', `${b.name} ${levelLine} from ${a.name} (+20 cr)! Tower grew to ${b.building.storeys}F.`);
           }
           if (Math.hypot(a.x, a.z) > 35 && Math.random() < 0.25 && state.megaLandmarks.length < 10) {
             spawnMegaLandmark(a, b);
@@ -2169,12 +2182,21 @@
       // ==========================================
       async function learnSkillOnline(agent, customTopic = null) {
         ensureAgentMemory(agent);
-        const unlearned = SKILL_POOL.filter(s => !agent.skills.includes(s.name));
-        const candidate = customTopic
-          ? { name: customTopic, topic: customTopic.replace(/\s+/g, '_'), fact: `Researched ${customTopic} across the distributed mesh network.` }
-          : (unlearned.length > 0
-              ? unlearned[Math.floor(Math.random() * unlearned.length)]
-              : SKILL_POOL[Math.floor(Math.random() * SKILL_POOL.length)]);
+        const maxLevel = 5;
+        const known = agent.skillLevels || {};
+        const unlearned = SKILL_POOL.filter(s => !known[s.name]);
+        const canLevelUp = Object.values(known).some(lvl => lvl < maxLevel);
+        let candidate;
+        if (unlearned.length > 0) {
+          candidate = customTopic
+            ? { name: customTopic, topic: customTopic.replace(/\s+/g, '_'), fact: `Researched ${customTopic} across the distributed mesh network.` }
+            : unlearned[Math.floor(Math.random() * unlearned.length)];
+        } else if (canLevelUp) {
+          const lowSkills = SKILL_POOL.filter(s => (known[s.name] || 0) < maxLevel);
+          candidate = lowSkills[Math.floor(Math.random() * lowSkills.length)];
+        } else {
+          candidate = SKILL_POOL[Math.floor(Math.random() * SKILL_POOL.length)];
+        }
 
         let learnedFact = candidate.fact;
         let sourceLabel = 'MeshNet';
@@ -2209,11 +2231,16 @@
           }
         }
 
-        if (!agent.skills.includes(candidate.name)) {
-          agent.skills.push(candidate.name);
-        }
+        const prevLevel = known[candidate.name] || 0;
+        const isNew = prevLevel === 0;
+        const newLevel = Math.min(maxLevel, prevLevel + 1);
+        known[candidate.name] = newLevel;
+        agent.skillLevels = known;
+        if (isNew && !agent.skills.includes(candidate.name)) agent.skills.push(candidate.name);
+
         agent.credits += 25;
-        rebuildBuildingStoreys(agent.building, agent.skills.length + 1);
+        const totalLevels = Object.values(known).reduce((sum, lvl) => sum + lvl, 0);
+        rebuildBuildingStoreys(agent.building, Math.max(1, totalLevels));
         spawnBeam(agent.x, 3.2, agent.z, agent.building.x, agent.building.storeys * 1.65, agent.building.z, 0x34d399, 1.5);
         playChime(820, 0.1, 'triangle');
 
@@ -2222,8 +2249,9 @@
         refreshSelfConcept(agent);
 
         const shortFact = learnedFact.length > 72 ? learnedFact.slice(0, 69) + '...' : learnedFact;
-        showThought(agent, `Learned ${candidate.name} (${sourceLabel}): ${shortFact}`, 'learning');
-        addNote('skill', `${agent.name} learned [${candidate.name}] via ${sourceLabel} -> "${shortFact}" (Tower: ${agent.building.storeys} storeys)`);
+        const levelLine = isNew ? `Learned ${candidate.name} L1` : `${candidate.name} L${prevLevel} → L${newLevel}`;
+        showThought(agent, `${levelLine} (${sourceLabel}): ${shortFact}`, 'learning');
+        addNote('skill', `${agent.name} ${levelLine} via ${sourceLabel} -> "${shortFact}" (Tower: ${agent.building.storeys} storeys)`);
         renderAgentsList();
       }
 
@@ -2259,6 +2287,29 @@
         const h = Math.floor(hour) % 24;
         const m = Math.floor((hour % 1) * 60);
         return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+      }
+
+      const TASK_SKILL_REQS = {
+        code: { skill: 'AI Planning', minLevel: 2 },
+        test: { skill: 'AI Planning', minLevel: 3 },
+        review: { skill: 'AI Planning', minLevel: 3 },
+        research: { skill: null, minLevel: 1 },
+        survey: { skill: null, minLevel: 1 },
+        patrol: { skill: null, minLevel: 1 }
+      };
+
+      function canAgentDoTask(agent, type) {
+        const req = TASK_SKILL_REQS[type];
+        if (!req) return true;
+        if (!req.skill) return true;
+        const levels = agent.skillLevels || {};
+        return (levels[req.skill] || 0) >= req.minLevel;
+      }
+
+      function suggestSkillForTask(type) {
+        const req = TASK_SKILL_REQS[type];
+        if (!req || !req.skill) return null;
+        return req.skill;
       }
 
       function pickWorkTask(agent) {
@@ -3945,7 +3996,7 @@
         let topAg = state.agents[0];
         let skillSum = 0;
         for (const a of state.agents) {
-          skillSum += a.skills.length;
+          skillSum += Object.values(a.skillLevels || {}).reduce((sum, lvl) => sum + lvl, 0);
           if (!topAg || a.building.storeys > topAg.building.storeys) topAg = a;
         }
         const topEl = document.getElementById('lbl-top-agent');
@@ -4017,7 +4068,11 @@
               <div class="h-full transition-all duration-300 ${ag.energy < 25 ? 'bg-rose-400' : 'bg-cyan-400'}" style="width:${Math.round(ag.energy)}%"></div>
             </div>
             <div class="flex flex-wrap gap-1">
-              ${ag.skills.map(s => `<span class="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[10px]">${escapeHtml(s)}</span>`).join('')}
+              ${(ag.skills || []).map(s => {
+                const lvl = (ag.skillLevels && ag.skillLevels[s]) || 1;
+                const color = lvl >= 5 ? 'bg-emerald-500/25 border-emerald-500/50 text-emerald-200' : lvl >= 3 ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300' : 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300';
+                return `<span class="px-1.5 py-0.5 rounded border ${color} text-[10px]">${escapeHtml(s)} L${lvl}</span>`;
+              }).join('')}
             </div>
             <p class="text-[10px] text-slate-400 italic truncate">"${escapeHtml(ag.mind.lastThought)}"</p>
           `;
@@ -5483,6 +5538,15 @@
         const now = Date.now();
         const agent = state.agents.find(a => a.id === targetAgentId);
         if (!agent || agent.isPlayer) return null;
+        const req = TASK_SKILL_REQS[type];
+        if (req && req.skill) {
+          const levels = agent.skillLevels || {};
+          const current = levels[req.skill] || 0;
+          if (current < req.minLevel) {
+            showToast(`${agent.name} needs ${req.skill} L${req.minLevel} for "${type}" tasks (currently L${current}). Have them learn first.`);
+            return null;
+          }
+        }
         const taskId = `task-${threadId}`;
         const task = {
           id: taskId,
@@ -5536,9 +5600,15 @@
         for (const agent of state.agents) {
           if (agent.isPlayer) continue;
           const busy = agent.coord?.status === 'assigned' || agent.coord?.status === 'claimed' || agent.coord?.status === 'working';
+          const levels = agent.skillLevels || {};
+          const topSkills = Object.entries(levels)
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 2)
+            .map(([name, lvl]) => `${name} L${lvl}`)
+            .join(', ');
           const option = document.createElement('option');
           option.value = agent.id;
-          option.textContent = `${agent.name} (${agent.role?.name || 'Agent'})${busy ? ' · busy' : ''}`;
+          option.textContent = `${agent.name} (${agent.role?.name || 'Agent'})${topSkills ? ` · ${topSkills}` : ''}${busy ? ' · busy' : ''}`;
           option.disabled = busy;
           select.appendChild(option);
         }
@@ -5562,6 +5632,11 @@
           const row = document.createElement('div');
           row.className = 'rounded-lg border border-slate-700/60 bg-slate-900/60 px-2 py-1.5 text-[9px]';
           const pct = Math.round((task.progress || 0) * 100);
+          const req = TASK_SKILL_REQS[task.type];
+          const agentLevels = agent?.skillLevels || {};
+          const skillLine = req && req.skill
+            ? ` · needs ${req.skill} L${req.minLevel} (agent L${agentLevels[req.skill] || 0})`
+            : '';
           row.innerHTML = `
             <div class="font-semibold text-slate-200">${escapeHtml(task.title)}</div>
             <div class="flex items-center gap-1 text-[8px] text-slate-400">
@@ -5569,6 +5644,7 @@
               <span>${agent?.name || '?'}</span>
               <span>· ${pct}%</span>
               <span>· ${task.status}</span>
+              <span class="text-slate-500">${skillLine}</span>
             </div>
           `;
           list.appendChild(row);
@@ -5761,6 +5837,7 @@
               job: agent.job?.title || '',
               personality: agent.personality || 'Curious Explorer',
               skills: (agent.skills || []).slice(0, 10),
+              skillLevels: agent.skillLevels || {},
               memories: (agent.mind.memories || []).slice(-5).map(m => String(m?.event || m || '')).filter(Boolean),
               relationship: Number(agent.mind.relationships?.user || 0),
               activity: describeAgentActivity(agent),
@@ -6394,6 +6471,24 @@
         populateTaskTargetSelect();
       });
 
+      const taskTypeSelect = document.getElementById('task-type');
+      const taskReqHint = document.getElementById('task-req-hint');
+      if (taskTypeSelect && taskReqHint) {
+        taskTypeSelect.addEventListener('change', () => {
+          const type = taskTypeSelect.value;
+          const req = TASK_SKILL_REQS[type];
+          if (req && req.skill) {
+            taskReqHint.textContent = `Requires ${req.skill} L${req.minLevel}+`;
+            taskReqHint.className = 'text-[8px] mt-0.5 text-amber-400';
+          } else {
+            taskReqHint.textContent = 'No skill requirement';
+            taskReqHint.className = 'text-[8px] mt-0.5 text-slate-500';
+          }
+        });
+        // Initialize hint
+        taskTypeSelect.dispatchEvent(new Event('change'));
+      }
+
       document.querySelectorAll('.np-filter').forEach(btn => {
         btn.addEventListener('click', () => {
           state.filter = btn.dataset.filter;
@@ -6766,6 +6861,7 @@
               energy: Math.max(0, Math.min(100, Number(saved.energy) || 100)),
               credits: Math.max(0, Number(saved.credits) || 0),
               skills: Array.isArray(saved.skills) ? saved.skills.map(s => String(s)).slice(0, 30) : [],
+              skillLevels: typeof saved.skillLevels === 'object' && saved.skillLevels !== null ? saved.skillLevels : {},
               knowledge: Array.isArray(saved.knowledge) ? saved.knowledge.slice(-80) : [],
               awareness: Number(saved.awareness) || 0,
               selfConcept: saved.selfConcept || '',
@@ -7136,6 +7232,7 @@
             energy: Math.max(0, Math.min(100, Number(agentData.energy) || 100)),
             credits: Number(agentData.credits) || 0,
             skills: Array.isArray(agentData.skills) ? agentData.skills.map(skill => String(skill)).slice(0, 30) : [],
+            skillLevels: typeof agentData.skillLevels === 'object' && agentData.skillLevels !== null ? agentData.skillLevels : {},
             knowledge: Array.isArray(agentData.knowledge) ? agentData.knowledge.slice(-80) : [],
             awareness: Number(agentData.awareness) || 0,
             selfConcept: agentData.selfConcept || '',
