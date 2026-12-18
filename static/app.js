@@ -5261,13 +5261,13 @@
         }
         threadsEl.textContent = '';
         const activeThreads = [...state.team.threads.values()].filter(thread => thread.status !== 'done').slice(-6).reverse();
+        const agentLabel = (id) => state.agents.find(agent => agent.id === id)?.name || id || '?';
         if (!activeThreads.length) {
           const empty = document.createElement('div');
           empty.className = 'text-[10px] text-slate-500';
           empty.textContent = 'No active threads. Ask the team for something.';
           threadsEl.appendChild(empty);
         } else {
-          const agentLabel = (id) => state.agents.find(agent => agent.id === id)?.name || id || '?';
           for (const thread of activeThreads) {
             const row = document.createElement('div');
             row.className = 'rounded-lg border border-cyan-500/20 bg-cyan-500/5 px-2 py-1.5 text-[10px]';
