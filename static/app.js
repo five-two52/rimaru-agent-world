@@ -134,6 +134,13 @@
         pollLive: false,
         pollTimer: null,
         pollSeenChat: new Set(),
+        team: {
+          threads: new Map(),
+          feed: [],
+          seen: new Set(),
+          timer: 0,
+          lastAgentAction: 0
+        },
         pollInFlight: false,
         lastPresencePublish: 0,
         roads: [],
@@ -1686,9 +1693,8 @@
       function focusPlayerAgent() {
         const player = ensurePlayerAgent();
         state.manualCam = false;
-        if (!state.followedAgentId || !state.agents.some(a => a.id === state.followedAgentId)) {
-          state.followedAgentId = player.id;
-        }
+        state.followedAgentId = player.id;
+        updateCamBanner(player.name);
         return player;
       }
 
@@ -3431,6 +3437,7 @@
           }
           maybeFoundLineages(dt, now);
           maybeReflectAgents(dt);
+          tickTeamCoordination(dt);
           if (state.worldRadius < state.maxRadius && state.expansionRate > 0) {
             state.worldRadius = Math.min(state.maxRadius, state.worldRadius + state.expansionRate * dt);
             groundMesh.scale.set(state.worldRadius, 1, state.worldRadius);
@@ -4505,6 +4512,8 @@
           appendAgentChat('agent', payload.message, payload.name);
         });
 
+        socket.on('room-coord', applyCoordEntry);
+
         socket.on('room-error', payload => showToast(payload?.error || 'Room error'));
       }
 
@@ -4538,6 +4547,7 @@
             appendAgentChat('agent', message.message, message.name);
           }
           if (state.pollSeenChat.size > 300) state.pollSeenChat.clear();
+          for (const entry of Array.isArray(live.coord) ? live.coord : []) applyCoordEntry(entry);
         } catch (_) {
         } finally {
           state.pollInFlight = false;
@@ -4571,6 +4581,392 @@
         if (state.pollTimer) clearInterval(state.pollTimer);
         state.pollTimer = null;
         state.pollLive = false;
+      }
+
+      const COORD_KINDS = new Set(['team', 'assign', 'claim', 'progress', 'done', 'help']);
+      const COORD_COOLDOWN_MS = 18000;
+      const COORD_RESOLVE_MS = 18000;
+      const COORD_CLAIM_TIMEOUT_MS = 30000;
+      const CLIENT_BLOCKED_TERMS = ['<script', 'javascript:', 'system prompt', 'ignore previous'];
+
+      function coordId() {
+        return `c_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+      }
+
+      function coordTime(entry) {
+        return Math.round((Number(entry?.at) || Date.now() / 1000) * 1000);
+      }
+
+      function rememberCoordMemory(agent, event, importance = 2) {
+        if (!agent || !agent.mind) return;
+        agent.mind.memories = agent.mind.memories || [];
+        agent.mind.memories.push({ event, importance });
+        if (agent.mind.memories.length > 20) agent.mind.memories = agent.mind.memories.slice(-20);
+      }
+
+      function setAgentCoord(agent, patch) {
+        if (!agent) return;
+        agent.coord = { ...(agent.coord || {}), ...patch, updatedAt: Date.now() };
+      }
+
+      function freeAgentForCoord(agent, activeIds) {
+        if (!agent || agent.isPlayer || !agent.id) return false;
+        if (activeIds.has(agent.id)) return false;
+        const status = agent.coord?.status;
+        if (status === 'assigned' || status === 'claimed' || status === 'working') return false;
+        if (agent.mind?.state === 'RECHARGING' || agent.mind?.state === 'ASLEEP' || agent.sleeping) return false;
+        return true;
+      }
+
+      function decideTeamAction({ agents = [], threads, now, lastActionAt = 0, cooldown = COORD_COOLDOWN_MS, task = '', newId = coordId }) {
+        if (!task || now - lastActionAt < cooldown) return null;
+        const activeIds = new Set();
+        for (const thread of threads.values()) {
+          if (thread.status === 'assigned' || thread.status === 'active' || thread.status === 'working') {
+            if (thread.leadId) activeIds.add(thread.leadId);
+            if (thread.peerId) activeIds.add(thread.peerId);
+          }
+        }
+        const candidates = agents.filter(agent => freeAgentForCoord(agent, activeIds));
+        if (!candidates.length) return null;
+        const lead = candidates.slice().sort((a, b) =>
+          ((b.mind?.confidence || 0) - (a.mind?.confidence || 0)) || String(a.id).localeCompare(String(b.id))
+        )[0];
+        const peers = candidates.filter(agent => agent.id !== lead.id);
+        if (!peers.length) return { type: 'handled', threadId: newId(), leadId: lead.id, task };
+        const peer = peers.slice().sort((a, b) =>
+          Math.hypot(a.x - lead.x, a.z - lead.z) - Math.hypot(b.x - lead.x, b.z - lead.z)
+        )[0];
+        return { type: 'assign', threadId: newId(), leadId: lead.id, peerId: peer.id, task };
+      }
+
+      function pickCoordTask() {
+        const research = (state.artifacts?.research || []).slice(-1)[0];
+        if (research?.title) return `Follow up on "${research.title}" and share one fresh finding.`;
+        const landmarks = Array.isArray(state.megaLandmarks) ? state.megaLandmarks : [];
+        if (landmarks.length) {
+          const landmark = landmarks[Math.floor(Math.random() * landmarks.length)];
+          const label = landmark.name || landmark.title || 'landmark';
+          return `Scout ${label} and report back one useful observation.`;
+        }
+        return 'Patrol the plaza and share one useful observation with the team.';
+      }
+
+      function isTeamPanelVisible() {
+        const view = document.getElementById('view-team');
+        return !!view && !view.classList.contains('hidden');
+      }
+
+      function renderTeamPanel() {
+        const roster = document.getElementById('team-roster');
+        const threadsEl = document.getElementById('team-threads');
+        const feedEl = document.getElementById('team-feed');
+        const summary = document.getElementById('team-summary');
+        if (!roster || !threadsEl || !feedEl) return;
+        const people = (state.roomUsers || []).map(user => user.name).filter(Boolean);
+        if (summary) {
+          const active = [...state.team.threads.values()].filter(thread => thread.status !== 'done').length;
+          summary.textContent = `${people.length} online · ${state.agents.length} agents · ${active} active thread${active === 1 ? '' : 's'}`;
+        }
+        roster.textContent = '';
+        const items = [
+          ...(state.roomUsers || []).map(user => ({
+            key: `u:${user.userId}`,
+            label: user.name || 'Explorer',
+            sub: 'player',
+            you: user.userId === state.userId
+          })),
+          ...state.agents.map(agent => ({
+            key: `a:${agent.id}`,
+            label: agent.name,
+            sub: `${agent.role?.name || 'Agent'} · ${agent.coord?.status || agent.mind?.state?.toLowerCase() || 'idle'}`,
+            you: agent.isPlayer
+          }))
+        ];
+        if (!items.length) {
+          const empty = document.createElement('div');
+          empty.className = 'text-[10px] text-slate-500';
+          empty.textContent = 'No one here yet.';
+          roster.appendChild(empty);
+        } else {
+          for (const item of items.slice(-40)) {
+            const row = document.createElement('div');
+            row.className = 'flex items-center justify-between gap-2 rounded-lg bg-slate-900/70 border border-slate-700/60 px-2 py-1.5 text-[10px]';
+            const left = document.createElement('span');
+            left.className = item.you ? 'text-cyan-300' : 'text-slate-200';
+            left.textContent = item.label;
+            const right = document.createElement('span');
+            right.className = 'shrink-0 text-[9px] text-slate-500';
+            right.textContent = item.sub;
+            row.append(left, right);
+            roster.appendChild(row);
+          }
+        }
+        threadsEl.textContent = '';
+        const activeThreads = [...state.team.threads.values()].filter(thread => thread.status !== 'done').slice(-6).reverse();
+        if (!activeThreads.length) {
+          const empty = document.createElement('div');
+          empty.className = 'text-[10px] text-slate-500';
+          empty.textContent = 'No active threads. Ask the team for something.';
+          threadsEl.appendChild(empty);
+        } else {
+          for (const thread of activeThreads) {
+            const row = document.createElement('div');
+            row.className = 'rounded-lg border border-cyan-500/20 bg-cyan-500/5 px-2 py-1.5 text-[10px]';
+            const head = document.createElement('div');
+            head.className = 'font-semibold text-cyan-200';
+            head.textContent = `${thread.status} · ${thread.task}`;
+            const meta = document.createElement('div');
+            meta.className = 'text-[9px] text-slate-400';
+            meta.textContent = `${thread.leadId || '?'} → ${thread.peerId || 'self'}`;
+            row.append(head, meta);
+            threadsEl.appendChild(row);
+          }
+        }
+        feedEl.textContent = '';
+        const feed = state.team.feed.slice(-40).reverse();
+        if (!feed.length) {
+          const empty = document.createElement('div');
+          empty.className = 'text-[10px] text-slate-500';
+          empty.textContent = 'Team messages will appear here.';
+          feedEl.appendChild(empty);
+        } else {
+          for (const entry of feed) {
+            const row = document.createElement('div');
+            row.className = 'rounded-lg bg-slate-900/60 px-2 py-1.5 text-[10px]';
+            const head = document.createElement('div');
+            head.className = 'flex items-center justify-between gap-2 text-[9px] text-slate-500';
+            const who = document.createElement('span');
+            who.textContent = `${entry.name || 'Unknown'} · ${entry.kind}`;
+            const when = document.createElement('span');
+            when.textContent = new Date(coordTime(entry)).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+            head.append(who, when);
+            const body = document.createElement('div');
+            body.className = 'text-slate-300';
+            body.textContent = entry.text;
+            row.append(head, body);
+            feedEl.appendChild(row);
+          }
+        }
+      }
+
+      function applyCoordEntry(entry) {
+        if (!entry || !entry.id) return;
+        if (state.team.seen.has(entry.id)) return;
+        state.team.seen.add(entry.id);
+        if (state.team.seen.size > 400) state.team.seen.clear();
+        state.team.feed.push(entry);
+        if (state.team.feed.length > 60) state.team.feed.shift();
+
+        const now = coordTime(entry);
+        const threadId = String(entry.threadId || '');
+        const sender = entry.agentId ? state.agents.find(agent => agent.id === entry.agentId) : null;
+        const target = entry.targetAgentId ? state.agents.find(agent => agent.id === entry.targetAgentId) : null;
+        let thread = threadId ? state.team.threads.get(threadId) : null;
+
+        if (entry.kind === 'assign' && threadId) {
+          thread = { id: threadId, leadId: entry.agentId, peerId: entry.targetAgentId, task: entry.text, status: 'assigned', createdAt: now, lastAt: now, resolveAt: 0 };
+          state.team.threads.set(threadId, thread);
+          if (sender) setAgentCoord(sender, { threadId, task: entry.text, role: 'lead', peerId: entry.targetAgentId, status: 'assigned' });
+          if (target) setAgentCoord(target, { threadId, task: entry.text, role: 'assignee', peerId: entry.agentId, status: 'assigned' });
+          if (sender && !sender.isPlayer) rememberCoordMemory(sender, `Delegated: ${entry.text}`, 1);
+        } else if (entry.kind === 'claim' && threadId) {
+          if (!thread) {
+            thread = { id: threadId, leadId: entry.targetAgentId, peerId: entry.agentId, task: entry.text, status: 'active', createdAt: now, lastAt: now, resolveAt: now + COORD_RESOLVE_MS };
+            state.team.threads.set(threadId, thread);
+          } else {
+            thread.status = 'active';
+            thread.lastAt = now;
+            thread.resolveAt = now + COORD_RESOLVE_MS;
+            if (!thread.peerId) thread.peerId = entry.agentId;
+            if (!thread.leadId) thread.leadId = entry.targetAgentId;
+          }
+          if (sender) setAgentCoord(sender, { threadId, task: thread.task, role: 'assignee', peerId: entry.targetAgentId || thread.leadId, status: 'claimed', claimPosted: true });
+          if (target) setAgentCoord(target, { threadId, task: thread.task, role: 'lead', peerId: entry.agentId, status: 'working' });
+          if (sender && !sender.isPlayer) {
+            rememberCoordMemory(sender, `Accepted the task: ${thread.task}`, 2);
+            showThought(sender, `On it: ${thread.task}`, 'normal');
+          }
+        } else if (entry.kind === 'progress' && threadId) {
+          if (thread) {
+            thread.status = 'active';
+            thread.lastAt = now;
+            if (!thread.resolveAt) thread.resolveAt = now + COORD_RESOLVE_MS;
+          }
+          if (sender) setAgentCoord(sender, { threadId, status: 'working' });
+          if (target) setAgentCoord(target, { threadId, status: 'working' });
+        } else if (entry.kind === 'done' && threadId) {
+          if (thread) { thread.status = 'done'; thread.lastAt = now; thread.result = entry.text; }
+          if (sender) setAgentCoord(sender, { threadId, status: 'done' });
+          if (target) setAgentCoord(target, { threadId, status: 'done' });
+          if (sender && !sender.isPlayer) rememberCoordMemory(sender, `Finished: ${entry.text}`, 2);
+          if (target && !target.isPlayer && target.id !== sender?.id) rememberCoordMemory(target, `Received a completion report: ${entry.text}`, 1);
+        }
+
+        if (isTeamPanelVisible()) renderTeamPanel();
+      }
+
+      async function postCoord(payload = {}, actor = null) {
+        const text = String(payload.text || '').slice(0, 500).trim();
+        if (!text) return null;
+        if (CLIENT_BLOCKED_TERMS.some(term => text.toLowerCase().includes(term))) {
+          showToast('That message contains a blocked pattern');
+          return null;
+        }
+        const isAgent = !!actor && !actor.isPlayer;
+        const entry = {
+          id: coordId(),
+          userId: isAgent ? `agent:${actor.id}` : state.userId,
+          name: isAgent ? actor.name : (localStorage.getItem('rimaru_player_name') || 'Explorer'),
+          kind: COORD_KINDS.has(payload.kind) ? payload.kind : 'team',
+          text,
+          threadId: String(payload.threadId || '').slice(0, 120),
+          agentId: isAgent ? actor.id : (payload.agentId || ''),
+          targetAgentId: String(payload.targetAgentId || '').slice(0, 120),
+          at: Date.now() / 1000
+        };
+        applyCoordEntry(entry);
+        try {
+          if (state.multiplayerSocket?.connected) {
+            state.multiplayerSocket.emit('room-coord', { roomId: state.roomId, ...entry });
+          } else if (state.pollLive) {
+            await fetch(`/api/room/${encodeURIComponent(state.roomId)}/coord`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(entry)
+            });
+          }
+        } catch (_) {}
+        return entry;
+      }
+
+      function claimPendingAssignments(now) {
+        for (const agent of state.agents) {
+          if (agent.isPlayer || agent.coord?.status !== 'assigned') continue;
+          const thread = state.team.threads.get(agent.coord.threadId);
+          if (!thread || thread.status !== 'assigned') continue;
+          postCoord({ kind: 'claim', threadId: thread.id, agentId: agent.id, targetAgentId: thread.leadId, text: `On it: ${thread.task}` }, agent);
+        }
+      }
+
+      function resolveThreads(now) {
+        for (const [threadId, thread] of state.team.threads) {
+          if (thread.status === 'done') continue;
+          if (thread.status === 'assigned' && now - thread.createdAt > COORD_CLAIM_TIMEOUT_MS) {
+            const lead = state.agents.find(agent => agent.id === thread.leadId);
+            if (!lead) continue;
+            postCoord({ kind: 'done', threadId, agentId: lead.id, targetAgentId: thread.peerId || '', text: `Cancelled: no one took "${thread.task}"` }, lead);
+            thread.status = 'done';
+            thread.lastAt = now;
+            setAgentCoord(lead, { threadId, status: 'done' });
+            if (thread.peerId) {
+              const peer = state.agents.find(agent => agent.id === thread.peerId);
+              if (peer) setAgentCoord(peer, { threadId, status: 'done' });
+            }
+            continue;
+          }
+          if ((thread.status === 'active' || thread.status === 'working') && thread.resolveAt && now > thread.resolveAt) {
+            const workerId = thread.peerId || thread.leadId;
+            const worker = state.agents.find(agent => agent.id === workerId);
+            const lead = state.agents.find(agent => agent.id === thread.leadId);
+            if (!worker) continue;
+            const result = thread.peerId ? `Finished: ${thread.task}` : `Done: ${thread.task}`;
+            postCoord({ kind: 'progress', threadId, agentId: worker.id, targetAgentId: thread.leadId || '', text: 'Almost there.' }, worker);
+            postCoord({ kind: 'done', threadId, agentId: worker.id, targetAgentId: thread.leadId || '', text: result }, worker);
+            thread.status = 'done';
+            thread.lastAt = now;
+            setAgentCoord(worker, { threadId, status: 'done' });
+            if (lead) setAgentCoord(lead, { threadId, status: 'done' });
+            if (worker && !worker.isPlayer) rememberCoordMemory(worker, result, 2);
+          }
+        }
+      }
+
+      function tickTeamCoordination(dt) {
+        if (!state.running) return;
+        state.team.timer += dt;
+        if (state.team.timer < 1) return;
+        state.team.timer = 0;
+        const now = Date.now();
+        resolveThreads(now);
+        claimPendingAssignments(now);
+        if (now - state.team.lastAgentAction < COORD_COOLDOWN_MS) return;
+        const task = pickCoordTask();
+        const action = decideTeamAction({
+          agents: state.agents,
+          threads: state.team.threads,
+          now,
+          lastActionAt: state.team.lastAgentAction,
+          task
+        });
+        if (!action) return;
+        state.team.lastAgentAction = now;
+        if (action.type === 'assign') {
+          const lead = state.agents.find(agent => agent.id === action.leadId);
+          const peer = state.agents.find(agent => agent.id === action.peerId);
+          if (!lead || !peer) return;
+          postCoord({ kind: 'assign', threadId: action.threadId, agentId: lead.id, targetAgentId: peer.id, text: action.task }, lead);
+          setAgentCoord(lead, { threadId: action.threadId, task: action.task, role: 'lead', peerId: peer.id, status: 'assigned' });
+        } else if (action.type === 'handled') {
+          const lead = state.agents.find(agent => agent.id === action.leadId);
+          if (!lead) return;
+          postCoord({ kind: 'team', threadId: action.threadId, agentId: lead.id, text: `Taking this one myself: ${action.task}` }, lead);
+          setAgentCoord(lead, { threadId: action.threadId, task: action.task, role: 'lead', peerId: null, status: 'working' });
+          state.team.threads.set(action.threadId, {
+            id: action.threadId,
+            leadId: lead.id,
+            peerId: null,
+            task: action.task,
+            status: 'working',
+            createdAt: now,
+            lastAt: now,
+            resolveAt: now + 25000
+          });
+        }
+        if (isTeamPanelVisible()) renderTeamPanel();
+      }
+
+      function handleTeamRequest(text) {
+        const now = Date.now();
+        const activeIds = new Set();
+        for (const thread of state.team.threads.values()) {
+          if (thread.status === 'done') continue;
+          if (thread.leadId) activeIds.add(thread.leadId);
+          if (thread.peerId) activeIds.add(thread.peerId);
+        }
+        const candidates = state.agents.filter(agent => freeAgentForCoord(agent, activeIds));
+        if (!candidates.length) {
+          postCoord({ kind: 'help', text: `Everyone is busy right now. "${text}"` });
+          renderTeamPanel();
+          return;
+        }
+        const lead = candidates.slice().sort((a, b) =>
+          ((b.mind?.confidence || 0) - (a.mind?.confidence || 0)) || String(a.id).localeCompare(String(b.id))
+        )[0];
+        const peers = candidates.filter(agent => agent.id !== lead.id);
+        const threadId = coordId();
+        if (peers.length) {
+          const peer = peers.slice().sort((a, b) =>
+            Math.hypot(a.x - lead.x, a.z - lead.z) - Math.hypot(b.x - lead.x, b.z - lead.z)
+          )[0];
+          postCoord({ kind: 'assign', threadId, agentId: lead.id, targetAgentId: peer.id, text }, lead);
+          setAgentCoord(lead, { threadId, task: text, role: 'lead', peerId: peer.id, status: 'assigned' });
+        } else {
+          postCoord({ kind: 'team', threadId, agentId: lead.id, text: `Taking this one myself: ${text}` }, lead);
+          setAgentCoord(lead, { threadId, task: text, role: 'lead', peerId: null, status: 'working' });
+          state.team.threads.set(threadId, {
+            id: threadId,
+            leadId: lead.id,
+            peerId: null,
+            task: text,
+            status: 'working',
+            createdAt: now,
+            lastAt: now,
+            resolveAt: now + 25000
+          });
+        }
+        state.team.lastAgentAction = now;
+        renderTeamPanel();
       }
 
       function appendAgentChat(role, text, label) {
@@ -4881,6 +5277,15 @@
         updateCamBanner(null);
       });
 
+      function focusMyAvatar() {
+        const player = focusPlayerAgent();
+        renderAgentsList();
+        showToast(`${player.name}: WASD / Arrow keys to move, A/D turn`);
+        return player;
+      }
+      document.getElementById('btn-my-avatar')?.addEventListener('click', focusMyAvatar);
+      document.getElementById('player-pos-hud')?.addEventListener('click', focusMyAvatar);
+
       // ==========================================
       // Share Room panel: links, invites, presence, shared-save status & joining
       // ==========================================
@@ -4963,7 +5368,8 @@
       function renderShareModal() {
         if (!shareModalOpen) return;
         const linkInput = document.getElementById('share-room-link');
-        if (linkInput) linkInput.value = buildRoomShareUrl();
+        const shareUrl = buildRoomShareUrl();
+        if (linkInput && linkInput.value !== shareUrl) linkInput.value = shareUrl;
         const idEl = document.getElementById('share-room-id');
         if (idEl) idEl.textContent = state.roomId;
 
@@ -5134,6 +5540,13 @@
         const name = raw || 'Explorer';
         localStorage.setItem('rimaru_player_name', name);
         if (input) input.value = name;
+        const player = state.agents.find(a => a.isPlayer && a.playerId === state.userId);
+        if (player && player.name !== name) {
+          player.name = name;
+          renderAgentsList();
+          if (state.followedAgentId === player.id) updateCamBanner(name);
+          addNote('world', `Your avatar is now named ${name}.`);
+        }
         if (state.multiplayerSocket?.connected) {
           state.multiplayerSocket.emit('join-room', { roomId: state.roomId, userId: state.userId, name });
           showToast(`Display name set to ${name}`);
@@ -5149,7 +5562,14 @@
       document.getElementById('btn-share-room')?.addEventListener('click', async () => {
         openShareRoomModal();
         const copied = await copyTextToClipboard(buildRoomShareUrl());
-        showToast(copied ? `Room ${state.roomId} link copied` : `Room ${state.roomId} — use Copy Link in the share panel`);
+        if (copied) {
+          showToast(`Room ${state.roomId} link copied`);
+        } else {
+          const linkInput = document.getElementById('share-room-link');
+          linkInput?.focus();
+          linkInput?.select();
+          showToast(`Room ${state.roomId} — link selected, press Ctrl+C to copy`);
+        }
       });
 
       document.getElementById('room-presence')?.addEventListener('click', openShareRoomModal);
@@ -5247,6 +5667,7 @@
       const tabs = [
         { btn: 'tab-notepad', view: 'view-notepad' },
         { btn: 'tab-agents', view: 'view-agents' },
+        { btn: 'tab-team', view: 'view-team' },
         { btn: 'tab-work', view: 'view-work' },
         { btn: 'tab-settings', view: 'view-settings' }
       ];
@@ -5271,7 +5692,18 @@
             drawRelationshipGraph();
           }
           if (t.btn === 'tab-work') renderWorkPanel();
+          if (t.btn === 'tab-team') renderTeamPanel();
         });
+      });
+
+      document.getElementById('form-team')?.addEventListener('submit', (event) => {
+        event.preventDefault();
+        const input = document.getElementById('team-input');
+        const text = input?.value.trim();
+        if (!text) return;
+        if (input) input.value = '';
+        postCoord({ kind: 'team', text });
+        handleTeamRequest(text);
       });
 
       document.querySelectorAll('.np-filter').forEach(btn => {

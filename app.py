@@ -225,6 +225,43 @@ def socket_room_chat(payload):
     emit("room-chat", {"roomId": room_id, "userId": session_info["userId"], "name": name, "message": message, "at": now}, to=room_id)
 
 
+@socketio.on("room-coord")
+def socket_room_coord(payload):
+    payload = payload or {}
+    session_info = SOCKET_SESSIONS.get(request.sid)
+    if not session_info:
+        return
+    room_id = session_info["roomId"]
+    text = re.sub(r"[\x00-\x1f]", " ", str(payload.get("text", ""))).strip()[:500]
+    if not text:
+        return
+    now = time.time()
+    window = ROOM_CHAT_WINDOWS.setdefault(f"coord-sock:{request.sid}", [])
+    window[:] = [ts for ts in window if now - ts < 10]
+    if len(window) >= 20:
+        emit("room-error", {"error": "You are sending messages too quickly"})
+        return
+    if any(term in text.lower() for term in BLOCKED_CHAT_TERMS):
+        emit("room-error", {"error": "Message contains a blocked pattern"})
+        return
+    window.append(now)
+    # Human posts use the authoritative room profile name; agent-authored posts
+    # keep the agent's display name but are attributed to that agent id.
+    agent_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(payload.get("agentId") or ""))[:120]
+    user = ROOM_USERS.get(room_id, {}).get(session_info["userId"], {})
+    if agent_id:
+        entry_user_id = f"agent:{agent_id}"
+        name = _clean_name(payload.get("name"), user.get("name") or "Explorer")
+    else:
+        entry_user_id = session_info["userId"]
+        name = _clean_name(user.get("name") or payload.get("name"), "Explorer")
+    entry = publish_coord(room_id, entry_user_id, name, payload)
+    if not entry:
+        emit("room-error", {"error": "Live store unavailable"})
+        return
+    emit("room-coord", entry, to=room_id)
+
+
 @socketio.on("agent-movement")
 def socket_agent_movement(payload):
     payload = payload or {}
@@ -339,6 +376,32 @@ def api_room_chat(room_id):
     window.append(now)
     publish_chat(room_id, user_id, name, message)
     return jsonify({"ok": True})
+
+
+@app.post("/api/room/<room_id>/coord")
+def api_room_coord(room_id):
+    if not ROOM_ID_RE.match(room_id):
+        return jsonify({"error": "Invalid room id"}), 400
+    payload = request.get_json(silent=True) or {}
+    user_id = re.sub(r"[^a-zA-Z0-9_:-]", "", str(payload.get("userId") or ""))[:120]
+    if not user_id:
+        return jsonify({"error": "userId is required"}), 400
+    name = _clean_name(payload.get("name"), "Explorer")
+    text = re.sub(r"[\x00-\x1f]", " ", str(payload.get("text", ""))).strip()[:500]
+    if not text:
+        return jsonify({"error": "Message is required"}), 400
+    if any(term in text.lower() for term in BLOCKED_CHAT_TERMS):
+        return jsonify({"error": "Message contains a blocked pattern"}), 400
+    now = time.time()
+    window = ROOM_CHAT_WINDOWS.setdefault(f"coord:{room_id}:{user_id}", [])
+    window[:] = [ts for ts in window if now - ts < 10]
+    if len(window) >= 20:
+        return jsonify({"error": "You are sending messages too quickly"}), 429
+    window.append(now)
+    entry = publish_coord(room_id, user_id, name, payload)
+    if not entry:
+        return jsonify({"error": "Live store unavailable"}), 503
+    return jsonify({"ok": True, "entry": entry})
 
 
 @app.get("/api/room/<room_id>/live")
@@ -517,6 +580,10 @@ def live_room_keys(room_id):
     return f"{base}:presence", f"{base}:agents", f"{base}:chat"
 
 
+def live_coord_key(room_id):
+    return f"rimaru-live:{room_id}:coord"
+
+
 def publish_presence(room_id, user_id, name):
     presence_key, _, _ = live_room_keys(room_id)
     entry = json.dumps({"userId": user_id, "name": name, "lastSeen": time.time()}, separators=(",", ":"))
@@ -560,8 +627,41 @@ def publish_chat(room_id, user_id, name, message):
     return True
 
 
+COORD_KINDS = {"team", "assign", "claim", "progress", "done", "help"}
+COORD_LIMIT = 200
+COORD_TTL = 600
+
+
+def publish_coord(room_id, user_id, name, payload):
+    coord_key = live_coord_key(room_id)
+    kind = str(payload.get("kind") or "team")
+    if kind not in COORD_KINDS:
+        kind = "team"
+    entry = {
+        "id": re.sub(r"[^a-zA-Z0-9_-]", "", str(payload.get("id") or ""))[:120]
+        or f"{int(time.time() * 1000)}-{user_id}-{os.urandom(4).hex()}",
+        "roomId": room_id,
+        "userId": re.sub(r"[^a-zA-Z0-9_:-]", "", str(user_id))[:120],
+        "name": _clean_name(name, "Explorer"),
+        "kind": kind,
+        "threadId": re.sub(r"[^a-zA-Z0-9_-]", "", str(payload.get("threadId") or ""))[:120],
+        "agentId": re.sub(r"[^a-zA-Z0-9_-]", "", str(payload.get("agentId") or ""))[:120],
+        "targetAgentId": re.sub(r"[^a-zA-Z0-9_-]", "", str(payload.get("targetAgentId") or ""))[:120],
+        "text": re.sub(r"[\x00-\x1f]", " ", str(payload.get("text", ""))).strip()[:500],
+        "at": time.time(),
+    }
+    if not entry["text"]:
+        return None
+    if upstash_command("LPUSH", coord_key, json.dumps(entry, separators=(",", ":"))) is None:
+        return None
+    upstash_command("LTRIM", coord_key, 0, COORD_LIMIT - 1)
+    upstash_command("EXPIRE", coord_key, COORD_TTL)
+    return entry
+
+
 def read_room_live(room_id):
     presence_key, agents_key, chat_key = live_room_keys(room_id)
+    coord_key = live_coord_key(room_id)
     now = time.time()
     users = []
     raw_presence = upstash_command("HGETALL", presence_key)
@@ -604,7 +704,18 @@ def read_room_live(room_id):
             if isinstance(entry, dict):
                 chat.append(entry)
         chat.reverse()
-    return {"roomId": room_id, "users": users, "agentStates": agent_states, "chat": chat}
+    coord = []
+    raw_coord = upstash_command("LRANGE", coord_key, 0, COORD_LIMIT - 1)
+    if isinstance(raw_coord, list):
+        for value in raw_coord:
+            try:
+                entry = json.loads(value)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(entry, dict):
+                coord.append(entry)
+        coord.reverse()
+    return {"roomId": room_id, "users": users, "agentStates": agent_states, "chat": chat, "coord": coord}
 
 
 def snapshot_meta(payload):

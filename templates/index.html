@@ -107,6 +107,9 @@
       <button id="tab-agents" class="flex-1 py-2.5 text-xs font-semibold text-slate-400 hover:text-slate-200 border-b-2 border-transparent cursor-pointer">
         Minds
       </button>
+      <button id="tab-team" class="flex-1 py-2.5 text-xs font-semibold text-slate-400 hover:text-slate-200 border-b-2 border-transparent cursor-pointer">
+        Team
+      </button>
       <button id="tab-work" class="flex-1 py-2.5 text-xs font-semibold text-slate-400 hover:text-slate-200 border-b-2 border-transparent cursor-pointer">
         Work Life
       </button>
@@ -163,11 +166,42 @@
         </div>
         <canvas id="relationship-graph" width="340" height="180" class="h-[180px] w-full rounded-lg bg-slate-950/70"></canvas>
       </div>
-      <div id="agents-list" class="space-y-2"></div>
-    </div>
+<div id="agents-list" class="space-y-2"></div>
+      </div>
 
-    <!-- Tab 3: Work Life (daily routine, research & code outputs) -->
-    <div id="view-work" class="flex-1 hidden flex-col min-h-0 overflow-y-auto p-2.5 space-y-2.5 text-xs">
+      <!-- Tab 3: Team Coordination -->
+      <div id="view-team" class="flex-1 hidden flex-col min-h-0 overflow-y-auto p-2.5 space-y-2">
+        <div id="team-summary" class="rounded-xl bg-slate-900/90 border border-cyan-500/30 p-2 text-[10px] text-slate-300">Checking team…</div>
+        <div class="rounded-xl border border-slate-700/70 bg-slate-950/50 p-2">
+          <div class="mb-1 flex items-center justify-between">
+            <span class="text-[10px] font-semibold text-slate-300">Roster</span>
+            <span class="text-[9px] text-slate-500">online + agents</span>
+          </div>
+          <div id="team-roster" class="space-y-1 max-h-40 overflow-y-auto"></div>
+        </div>
+        <div class="rounded-xl border border-slate-700/70 bg-slate-950/50 p-2">
+          <div class="mb-1 flex items-center justify-between">
+            <span class="text-[10px] font-semibold text-slate-300">Threads</span>
+            <span class="text-[9px] text-slate-500">assign → claim → done</span>
+          </div>
+          <div id="team-threads" class="space-y-1"></div>
+        </div>
+        <div class="rounded-xl border border-slate-700/70 bg-slate-950/50 p-2">
+          <div class="mb-1 flex items-center justify-between">
+            <span class="text-[10px] font-semibold text-slate-300">Coordination feed</span>
+            <span class="text-[9px] text-slate-500">live</span>
+          </div>
+          <div id="team-feed" class="space-y-1 max-h-48 overflow-y-auto"></div>
+        </div>
+        <form id="form-team" class="flex gap-1.5 border-t border-slate-700/60 pt-1">
+          <input id="team-input" type="text" maxlength="500" placeholder="Ask the team for something..." class="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950/90 px-2 py-1.5 text-xs text-slate-100 placeholder-slate-500 outline-none focus:border-cyan-400" />
+          <button type="submit" class="shrink-0 rounded-lg bg-cyan-500/25 hover:bg-cyan-500/40 px-2.5 py-1.5 text-xs font-semibold text-cyan-200">Send</button>
+        </form>
+        <div class="text-[9px] leading-relaxed text-slate-500">Teamy-style coordination: a lead agent delegates a thread, a peer claims it, and both report progress and completion. Entries sync with the room.</div>
+      </div>
+
+      <!-- Tab 4: Work Life (daily routine, research & code outputs) -->
+      <div id="view-work" class="flex-1 hidden flex-col min-h-0 overflow-y-auto p-2.5 space-y-2.5 text-xs">
       <div id="work-summary"></div>
       <div>
         <div class="mb-1 flex items-center justify-between">
@@ -354,17 +388,20 @@
     <div class="flex items-end gap-2 pointer-events-auto">
       <div class="glass-panel rounded-2xl p-1.5 shadow-lg hidden sm:block">
         <canvas id="minimap" width="112" height="112" class="rounded-xl block"></canvas>
-        <div id="player-pos-hud" class="pb-0.5 text-center text-[10px] font-semibold text-cyan-300 tabular-nums">You: —, — m</div>
+        <div id="player-pos-hud" title="Click to follow and control your avatar (WASD / Arrow keys)" class="cursor-pointer rounded px-1 pb-0.5 text-center text-[10px] font-semibold text-cyan-300 hover:bg-cyan-500/15 hover:text-cyan-100 tabular-nums">You: —, — m</div>
       </div>
       <div id="selected-banner" class="glass-panel rounded-xl px-3 py-2 flex items-center gap-3 shadow-lg text-xs max-w-full">
         <span class="text-slate-400">Camera:</span>
         <span id="cam-target-label" class="font-semibold text-cyan-300 truncate max-w-[160px] sm:max-w-xs">Free Orbit (Drag to rotate, Scroll to zoom)</span>
+        <button id="btn-my-avatar" title="Follow and control your avatar (WASD / Arrow keys)" class="px-2 py-0.5 rounded bg-cyan-500/25 hover:bg-cyan-500/45 text-cyan-200 text-[11px] cursor-pointer">My Avatar</button>
         <button id="btn-pov-cam" class="hidden px-2 py-0.5 rounded bg-purple-500/30 hover:bg-purple-500/50 text-purple-200 text-[11px] cursor-pointer">Bot POV</button>
         <button id="btn-free-cam" class="hidden px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-slate-200 text-[11px] cursor-pointer">Reset Cam</button>
       </div>
     </div>
     <div class="glass-panel rounded-xl px-3 py-1.5 text-[11px] text-slate-300 hidden md:flex items-center gap-3 pointer-events-auto">
       <span>Click any bot to follow</span>
+      <span class="text-slate-600">•</span>
+      <span>WASD / Arrows move your avatar</span>
       <span class="text-slate-600">•</span>
       <span>Rimaru: <strong id="stat-rimaru-height" class="text-amber-300">32 Storeys</strong></span>
       <span class="text-slate-600">•</span>
