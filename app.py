@@ -632,11 +632,25 @@ COORD_LIMIT = 200
 COORD_TTL = 600
 
 
+def _coord_number(value, low=-1000.0, high=1000.0):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number or number in (float("inf"), float("-inf")):
+        return None
+    return round(max(low, min(high, number)), 2)
+
+
 def publish_coord(room_id, user_id, name, payload):
     coord_key = live_coord_key(room_id)
     kind = str(payload.get("kind") or "team")
     if kind not in COORD_KINDS:
         kind = "team"
+    target_x = _coord_number(payload.get("targetX"))
+    target_z = _coord_number(payload.get("targetZ"))
+    if target_x is None or target_z is None:
+        target_x = target_z = None
     entry = {
         "id": re.sub(r"[^a-zA-Z0-9_-]", "", str(payload.get("id") or ""))[:120]
         or f"{int(time.time() * 1000)}-{user_id}-{os.urandom(4).hex()}",
@@ -648,6 +662,10 @@ def publish_coord(room_id, user_id, name, payload):
         "agentId": re.sub(r"[^a-zA-Z0-9_-]", "", str(payload.get("agentId") or ""))[:120],
         "targetAgentId": re.sub(r"[^a-zA-Z0-9_-]", "", str(payload.get("targetAgentId") or ""))[:120],
         "text": re.sub(r"[\x00-\x1f]", " ", str(payload.get("text", ""))).strip()[:500],
+        "targetX": target_x,
+        "targetZ": target_z,
+        "place": re.sub(r"[\x00-\x1f<>]", "", str(payload.get("place") or "")).strip()[:80],
+        "phase": re.sub(r"[^a-z-]", "", str(payload.get("phase") or "").lower())[:20],
         "at": time.time(),
     }
     if not entry["text"]:

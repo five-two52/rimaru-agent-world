@@ -144,6 +144,7 @@
         },
         pollInFlight: false,
         lastPresencePublish: 0,
+        missionMarkers: new Map(),
         roads: [],
         roadNodes: [{ x: 0, z: 0 }],
         trees: [],
@@ -2769,6 +2770,23 @@
           minimapCtx.fillRect(half + b.x * scale - 1.5, half + b.z * scale - 1.5, 3, 3);
         }
 
+        // Active coordinated mission sites
+        for (const thread of state.team.threads.values()) {
+          if (thread.status === 'done' || !Number.isFinite(thread.x) || !Number.isFinite(thread.z)) continue;
+          const mx = half + thread.x * scale;
+          const mz = half + thread.z * scale;
+          const color = thread.arrivedAt ? '#fbbf24' : '#38bdf8';
+          minimapCtx.strokeStyle = color;
+          minimapCtx.lineWidth = 1.5;
+          minimapCtx.beginPath();
+          minimapCtx.arc(mx, mz, 4, 0, Math.PI * 2);
+          minimapCtx.stroke();
+          minimapCtx.fillStyle = color;
+          minimapCtx.beginPath();
+          minimapCtx.arc(mx, mz, 1.3, 0, Math.PI * 2);
+          minimapCtx.fill();
+        }
+
         // Agents
         for (const ag of state.agents) {
           minimapCtx.fillStyle = ag.id === state.followedAgentId ? '#ffffff' : '#38bdf8';
@@ -2839,6 +2857,8 @@
       }
 
       function chooseCommonSenseGoal(agent) {
+        // A coordinated mission keeps the agent on task until it reaches the site.
+        if (activeCoordMission(agent)) return 'EXPLORE';
         const senses = senseEnvironment(agent);
         const cs = agent.commonSense;
         const block = getDailyBlock();
@@ -3384,6 +3404,7 @@
             cry.position.y = 4.5 + Math.sin(now * 0.0025 + m.x) * 0.45;
           }
         }
+        updateMissionMarkers(now);
         if (state.weather !== 'clear') {
           const posArr = weatherGeo.attributes.position.array;
           const fallSpeed = state.weather === 'rain' ? 42 : 9;
@@ -3587,13 +3608,16 @@
                         ag.targetZ = peer.z;
                       }
                     }
+                    const onMission = !!activeCoordMission(ag);
                     if (data.goal === 'WORK') {
-                      if (ag.mind.state === 'EXPLORING') beginGoingToWork(ag, true);
+                      if (!onMission && ag.mind.state === 'EXPLORING') beginGoingToWork(ag, true);
                     }
                     if (data.goal === 'RECHARGE') {
-                      if (ag.mind.state === 'WORKING' || ag.mind.state === 'GOING_TO_WORK') stopWorking(ag, '');
-                      ag.mind.state = 'RECHARGING';
-                      ag.sleeping = false;
+                      if (!onMission) {
+                        if (ag.mind.state === 'WORKING' || ag.mind.state === 'GOING_TO_WORK') stopWorking(ag, '');
+                        ag.mind.state = 'RECHARGING';
+                        ag.sleeping = false;
+                      }
                     }
                     if (data.goal === 'LEARN') learnSkillOnline(ag);
                   }
@@ -3610,7 +3634,7 @@
                 .finally(() => { ag.mind.llmDeciding = false; });
             }
 
-            if (ag.mind.learnCooldown <= 0 && ag.mind.state === 'EXPLORING') {
+            if (ag.mind.learnCooldown <= 0 && ag.mind.state === 'EXPLORING' && !activeCoordMission(ag)) {
               ag.mind.learnCooldown = (16 + Math.random() * 14) / (ag.role ? ag.role.learnMult : 1);
               learnSkillOnline(ag);
             }
@@ -3717,6 +3741,25 @@
                 ag.targetZ = ag.z + Math.cos(ag.heading) * 12;
                 continue;
               }
+              const mission = activeCoordMission(ag);
+              if (mission) {
+                ag.targetX = mission.x;
+                ag.targetZ = mission.z;
+                const missionKey = `${mission.x.toFixed(1)},${mission.z.toFixed(1)}`;
+                if (ag.coord.execKey !== missionKey) {
+                  ag.coord.execKey = missionKey;
+                  ag.pathQueue = [];
+                  ag.pathTargetKey = '';
+                }
+                if (mission.onsite) {
+                  // Pause at the site and take readings while the thread resolves.
+                  const limbs = ag.mesh.userData.limbs;
+                  const scan = Math.sin(now * 0.006);
+                  limbs.leftArmPivot.rotation.x = 0.8 + scan * 0.3;
+                  limbs.rightArmPivot.rotation.x = 0.8 - scan * 0.3;
+                  continue;
+                }
+              }
               // Check if target is across a river -> look for nearest bridge and cross it!
               const mySide1 = ag.x - riverXAtZ(ag.z);
               const tgtSide1 = ag.targetX - riverXAtZ(ag.targetZ);
@@ -3765,11 +3808,12 @@
               const goalDist = Math.hypot(dx, dz);
               const dist = Math.hypot(ag.targetX - ag.x, ag.targetZ - ag.z);
 
-              if (dist < 2.4) {
-                pickNewTarget(ag);
+              if (dist < (mission ? 3.4 : 2.4)) {
+                if (mission) arriveAtCoordMission(ag);
+                else pickNewTarget(ag);
               } else {
                 steerAndMoveForward(ag, Math.atan2(dx, dz), ag.speed * state.agentSpeedMult, dt, true, goalDist);
-                if (ag.energy < 20) {
+                if (ag.energy < 20 && !mission) {
                   ag.mind.state = 'RECHARGING';
                   showThought(ag, 'Low energy! Heading to recharge...', 'normal');
                 }
@@ -3779,9 +3823,10 @@
                 }
               }
 
-              if (ag.mind.chatCooldown <= 0) {
+              if (ag.mind.chatCooldown <= 0 && !activeCoordMission(ag)) {
                 for (const other of state.agents) {
                   if (other.id === ag.id || other.isPlayer || other.mind.state !== 'EXPLORING') continue;
+                  if (activeCoordMission(other)) continue;
                   if (Math.hypot(other.x - ag.x, other.z - ag.z) < 7.8) {
                     startConversation(ag, other);
                     break;
@@ -4588,6 +4633,7 @@
       const COORD_COOLDOWN_MS = 18000;
       const COORD_RESOLVE_MS = 18000;
       const COORD_CLAIM_TIMEOUT_MS = 30000;
+      const COORD_ONSITE_MS = 8000;
       const CLIENT_BLOCKED_TERMS = ['<script', 'javascript:', 'system prompt', 'ignore previous'];
 
       function coordId() {
@@ -4615,11 +4661,34 @@
         if (activeIds.has(agent.id)) return false;
         const status = agent.coord?.status;
         if (status === 'assigned' || status === 'claimed' || status === 'working') return false;
-        if (agent.mind?.state === 'RECHARGING' || agent.mind?.state === 'ASLEEP' || agent.sleeping) return false;
+        if (agent.sleeping) return false;
+        // Coordinated tasks are executed in the world. Free explorers take them
+        // immediately; workers and chatting agents can step away once claimed.
+        const availableStates = ['EXPLORING', 'GOING_TO_WORK', 'WORKING', 'IDLE', 'TALKING', 'LISTENING'];
+        if (!availableStates.includes(agent.mind?.state)) return false;
+        if ((agent.energy ?? 100) < 22) return false;
         return true;
       }
 
-      function decideTeamAction({ agents = [], threads, now, lastActionAt = 0, cooldown = COORD_COOLDOWN_MS, task = '', newId = coordId }) {
+      function coordCandidates(agents, activeIds) {
+        const free = agents.filter(agent => freeAgentForCoord(agent, activeIds));
+        const exploring = free.filter(agent => agent.mind?.state === 'EXPLORING');
+        return exploring.length ? exploring : free;
+      }
+
+      function prepareAgentForMission(agent) {
+        if (!agent || agent.isPlayer) return;
+        if (agent.mind?.state === 'WORKING' || agent.mind?.state === 'GOING_TO_WORK') {
+          stopWorking(agent, '');
+        }
+        if (agent.mind && agent.mind.state !== 'EXPLORING') {
+          agent.mind.state = 'EXPLORING';
+          agent.mind.partnerId = null;
+          agent.sleeping = false;
+        }
+      }
+
+      function decideTeamAction({ agents = [], threads, now, lastActionAt = 0, cooldown = COORD_COOLDOWN_MS, task = '', mission = null, newId = coordId }) {
         if (!task || now - lastActionAt < cooldown) return null;
         const activeIds = new Set();
         for (const thread of threads.values()) {
@@ -4628,17 +4697,118 @@
             if (thread.peerId) activeIds.add(thread.peerId);
           }
         }
-        const candidates = agents.filter(agent => freeAgentForCoord(agent, activeIds));
+        const candidates = coordCandidates(agents, activeIds);
         if (!candidates.length) return null;
         const lead = candidates.slice().sort((a, b) =>
           ((b.mind?.confidence || 0) - (a.mind?.confidence || 0)) || String(a.id).localeCompare(String(b.id))
         )[0];
         const peers = candidates.filter(agent => agent.id !== lead.id);
-        if (!peers.length) return { type: 'handled', threadId: newId(), leadId: lead.id, task };
+        const target = mission || chooseCoordTarget(task);
+        if (!peers.length) return { type: 'handled', threadId: newId(), leadId: lead.id, task, mission: target };
         const peer = peers.slice().sort((a, b) =>
           Math.hypot(a.x - lead.x, a.z - lead.z) - Math.hypot(b.x - lead.x, b.z - lead.z)
         )[0];
-        return { type: 'assign', threadId: newId(), leadId: lead.id, peerId: peer.id, task };
+        return { type: 'assign', threadId: newId(), leadId: lead.id, peerId: peer.id, task, mission: target };
+      }
+
+      function coordHash(value) {
+        let hash = 2166136261;
+        const text = String(value || '');
+        for (let i = 0; i < text.length; i++) {
+          hash ^= text.charCodeAt(i);
+          hash = Math.imul(hash, 16777619);
+        }
+        return hash >>> 0;
+      }
+
+      function coordPlaceFor(x, z) {
+        if (!Number.isFinite(x) || !Number.isFinite(z)) return 'field site';
+        let best = null;
+        let bestDist = Infinity;
+        for (const m of state.megaLandmarks || []) {
+          const d = Math.hypot(m.x - x, m.z - z);
+          if (d < bestDist) { bestDist = d; best = { label: 'Solar Relay', x: m.x, z: m.z }; }
+        }
+        for (const b of state.bridges || []) {
+          const d = Math.hypot(b.x - x, b.z - z);
+          if (d < bestDist) { bestDist = d; best = { label: 'River Bridge', x: b.x, z: b.z }; }
+        }
+        if (best && bestDist < 30) return `${best.label} (${best.x.toFixed(0)}, ${best.z.toFixed(0)})`;
+        return `sector (${x.toFixed(0)}, ${z.toFixed(0)})`;
+      }
+
+      function isGoodMissionSite(x, z) {
+        if (!Number.isFinite(x) || !Number.isFinite(z)) return false;
+        const edge = Math.max(16, (state.worldRadius || 60) - 5);
+        const radius = Math.hypot(x, z);
+        if (radius < 9 || radius > edge) return false;
+        const onBridge = (state.bridges || []).some(b => Math.hypot(b.x - x, b.z - z) < 4.5);
+        if (!onBridge && nearestRiverDistance(x, z) < 7) return false;
+        for (const obs of state.obstacles || []) {
+          if (Math.hypot(obs.x - x, obs.z - z) < (obs.r || 2) + 2.6) return false;
+        }
+        for (const b of state.buildings || []) {
+          if (Math.hypot(b.x - x, b.z - z) < 9) return false;
+        }
+        return true;
+      }
+
+      function chooseCoordTarget(seedText = '') {
+        const hash = coordHash(`${seedText}|${state.team.threads.size}`);
+        const landmarks = Array.isArray(state.megaLandmarks) ? state.megaLandmarks : [];
+        if (landmarks.length) {
+          const m = landmarks[hash % landmarks.length];
+          const baseAngle = Math.atan2(-m.z, -m.x) + (((hash >>> 8) % 6) * Math.PI) / 3;
+          for (const offset of [8, 10.5, 13, 16]) {
+            for (let k = 0; k < 6; k++) {
+              const angle = baseAngle + (k * Math.PI) / 3;
+              const x = m.x + Math.cos(angle) * offset;
+              const z = m.z + Math.sin(angle) * offset;
+              if (isGoodMissionSite(x, z)) {
+                return { x: +x.toFixed(1), z: +z.toFixed(1), place: `Solar Relay (${m.x.toFixed(0)}, ${m.z.toFixed(0)})` };
+              }
+            }
+          }
+        }
+        const bridges = Array.isArray(state.bridges) ? state.bridges : [];
+        if (bridges.length) {
+          const b = bridges[hash % bridges.length];
+          if (isGoodMissionSite(b.x, b.z)) {
+            return { x: +b.x.toFixed(1), z: +b.z.toFixed(1), place: 'River Bridge' };
+          }
+        }
+        let seed = (hash ^ 0x9e3779b9) >>> 0;
+        const nextRandom = () => {
+          seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+          return seed / 4294967296;
+        };
+        const maxR = Math.max(22, (state.worldRadius || 60) - 6);
+        for (let attempt = 0; attempt < 60; attempt++) {
+          const angle = nextRandom() * Math.PI * 2;
+          const r = 12 + Math.sqrt(nextRandom()) * Math.max(6, maxR - 12);
+          const x = Math.cos(angle) * r;
+          const z = Math.sin(angle) * r;
+          if (isGoodMissionSite(x, z)) {
+            return { x: +x.toFixed(1), z: +z.toFixed(1), place: `sector (${x.toFixed(0)}, ${z.toFixed(0)})` };
+          }
+        }
+        for (const r of [12, 16, 20, 26]) {
+          for (let k = 0; k < 12; k++) {
+            const angle = (k * Math.PI) / 6;
+            const x = Math.cos(angle) * r;
+            const z = Math.sin(angle) * r;
+            if (isGoodMissionSite(x, z)) {
+              return { x: +x.toFixed(1), z: +z.toFixed(1), place: `sector (${x.toFixed(0)}, ${z.toFixed(0)})` };
+            }
+          }
+        }
+        return { x: 12, z: 0, place: 'sector (12, 0)' };
+      }
+
+      function coordNum(value) {
+        if (value === null || value === undefined || value === '') return null;
+        const number = Number(value);
+        return Number.isFinite(number) ? number : null;
       }
 
       function pickCoordTask() {
@@ -4651,6 +4821,123 @@
           return `Scout ${label} and report back one useful observation.`;
         }
         return 'Patrol the plaza and share one useful observation with the team.';
+      }
+
+      function ensureMissionMarker(thread) {
+        if (!thread || thread.status === 'done' || !Number.isFinite(thread.x) || !Number.isFinite(thread.z)) {
+          if (thread) removeMissionMarker(thread.id);
+          return;
+        }
+        let marker = state.missionMarkers.get(thread.id);
+        if (marker) {
+          marker.group.position.set(thread.x, 0.08, thread.z);
+          return;
+        }
+        const group = new THREE.Group();
+        group.position.set(thread.x, 0.08, thread.z);
+        const ringMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.75, side: THREE.DoubleSide, depthWrite: false });
+        const ring = new THREE.Mesh(new THREE.RingGeometry(2.5, 3.05, 36), ringMat);
+        ring.rotation.x = -Math.PI / 2;
+        group.add(ring);
+        const pillarMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.28, depthWrite: false, side: THREE.DoubleSide });
+        const pillar = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.55, 16, 12, 1, true), pillarMat);
+        pillar.position.y = 8;
+        group.add(pillar);
+        scene.add(group);
+        state.missionMarkers.set(thread.id, { group, ring, pillar, ringMat, pillarMat });
+      }
+
+      function removeMissionMarker(threadId) {
+        const marker = state.missionMarkers.get(threadId);
+        if (!marker) return;
+        scene.remove(marker.group);
+        marker.group.traverse(obj => {
+          if (obj.geometry) obj.geometry.dispose();
+          if (obj.material) obj.material.dispose();
+        });
+        state.missionMarkers.delete(threadId);
+      }
+
+      function updateMissionMarkers(now) {
+        if (!state.missionMarkers.size) return;
+        for (const [threadId, marker] of state.missionMarkers) {
+          const thread = state.team.threads.get(threadId);
+          if (!thread || thread.status === 'done') {
+            removeMissionMarker(threadId);
+            continue;
+          }
+          const pulse = 1 + Math.sin(now * 0.004 + (thread.x || 0)) * 0.14;
+          marker.ring.scale.setScalar(pulse);
+          const color = thread.arrivedAt ? 0xfbbf24 : 0x38bdf8;
+          marker.ringMat.color.setHex(color);
+          marker.pillarMat.color.setHex(color);
+        }
+      }
+
+      function activeCoordMission(ag) {
+        if (!ag || ag.isPlayer || ag.coord?.role !== 'assignee') return null;
+        if (ag.coord.status !== 'claimed' && ag.coord.status !== 'working') return null;
+        const thread = ag.coord.threadId ? state.team.threads.get(ag.coord.threadId) : null;
+        if (!thread || thread.status === 'done') return null;
+        if (!Number.isFinite(thread.x) || !Number.isFinite(thread.z)) return null;
+        return { thread, x: thread.x, z: thread.z, onsite: !!thread.arrivedAt || ag.coord.phase === 'onsite' };
+      }
+
+      function nearestRiverDistance(x, z) {
+        try {
+          return Math.min(Math.abs(x - riverXAtZ(z)), Math.abs(z - river2ZAtX(x)));
+        } catch (_) {
+          return 999;
+        }
+      }
+
+      function describeMissionFinding(thread, worker) {
+        const x = Number(thread.x) || 0;
+        const z = Number(thread.z) || 0;
+        const place = thread.place || coordPlaceFor(x, z);
+        const notes = [];
+        const landmark = (state.megaLandmarks || []).reduce((best, m) => {
+          const d = Math.hypot(m.x - x, m.z - z);
+          return !best || d < best.d ? { d, m } : best;
+        }, null);
+        if (landmark && landmark.d < 14) {
+          notes.push(`the Solar Relay's ring is stable at (${landmark.m.x.toFixed(0)}, ${landmark.m.z.toFixed(0)})`);
+        }
+        if (nearestRiverDistance(x, z) < 16) {
+          notes.push(`the river is ${state.weather === 'rain' ? 'running high' : 'calm and crossable'} nearby`);
+        }
+        const weatherLine = state.weather === 'rain' ? 'rain is steady' : state.weather === 'snow' ? 'snow is drifting in' : 'skies are clear';
+        const nearby = state.agents.filter(a => a.id !== worker?.id && !a.isPlayer && Math.hypot(a.x - x, a.z - z) < 14);
+        if (nearby.length) notes.push(`crossed paths with ${nearby[0].name} nearby`);
+        if (!notes.length) notes.push(`${weatherLine} and the ground is easy to read`);
+        return `Field report from ${place}: ${notes.slice(0, 2).join(', and ')}.`;
+      }
+
+      function arriveAtCoordMission(ag) {
+        if (!ag || !ag.coord?.threadId) return;
+        const thread = state.team.threads.get(ag.coord.threadId);
+        if (!thread || thread.status === 'done' || thread.arrivedAt) return;
+        const now = Date.now();
+        thread.arrivedAt = now;
+        thread.resolveAt = now + COORD_ONSITE_MS;
+        thread.lastAt = now;
+        thread.workerId = ag.id;
+        setAgentCoord(ag, { phase: 'onsite', status: 'working' });
+        const site = thread.place || coordPlaceFor(thread.x, thread.z);
+        showThought(ag, `On site at ${site} — taking readings…`, 'normal');
+        spawnParticles(thread.x, 1.2, thread.z, 0x38bdf8, 10);
+        postCoord({
+          kind: 'progress',
+          threadId: thread.id,
+          agentId: ag.id,
+          targetAgentId: thread.leadId || '',
+          text: `On site at ${site}. Gathering findings…`,
+          phase: 'onsite',
+          targetX: thread.x,
+          targetZ: thread.z,
+          place: site
+        }, ag);
+        if (isTeamPanelVisible()) renderTeamPanel();
       }
 
       function isTeamPanelVisible() {
@@ -4711,15 +4998,22 @@
           empty.textContent = 'No active threads. Ask the team for something.';
           threadsEl.appendChild(empty);
         } else {
+          const agentLabel = (id) => state.agents.find(agent => agent.id === id)?.name || id || '?';
           for (const thread of activeThreads) {
             const row = document.createElement('div');
             row.className = 'rounded-lg border border-cyan-500/20 bg-cyan-500/5 px-2 py-1.5 text-[10px]';
             const head = document.createElement('div');
             head.className = 'font-semibold text-cyan-200';
-            head.textContent = `${thread.status} · ${thread.task}`;
+            const phase = thread.status === 'active'
+              ? (thread.arrivedAt ? 'on site' : 'en route')
+              : thread.status;
+            head.textContent = `${phase} · ${thread.task}`;
             const meta = document.createElement('div');
             meta.className = 'text-[9px] text-slate-400';
-            meta.textContent = `${thread.leadId || '?'} → ${thread.peerId || 'self'}`;
+            const site = Number.isFinite(thread.x) && Number.isFinite(thread.z)
+              ? ` · ${thread.place || coordPlaceFor(thread.x, thread.z)}`
+              : '';
+            meta.textContent = `${agentLabel(thread.leadId)} → ${thread.peerId ? agentLabel(thread.peerId) : 'self'}${site}`;
             row.append(head, meta);
             threadsEl.appendChild(row);
           }
@@ -4763,45 +5057,130 @@
         const threadId = String(entry.threadId || '');
         const sender = entry.agentId ? state.agents.find(agent => agent.id === entry.agentId) : null;
         const target = entry.targetAgentId ? state.agents.find(agent => agent.id === entry.targetAgentId) : null;
+        const mx = coordNum(entry.targetX);
+        const mz = coordNum(entry.targetZ);
         let thread = threadId ? state.team.threads.get(threadId) : null;
 
         if (entry.kind === 'assign' && threadId) {
-          thread = { id: threadId, leadId: entry.agentId, peerId: entry.targetAgentId, task: entry.text, status: 'assigned', createdAt: now, lastAt: now, resolveAt: 0 };
+          if (thread && thread.status === 'done') {
+            if (isTeamPanelVisible()) renderTeamPanel();
+            return;
+          }
+          thread = {
+            id: threadId,
+            leadId: entry.agentId,
+            peerId: entry.targetAgentId,
+            task: entry.text,
+            status: 'assigned',
+            createdAt: now,
+            lastAt: now,
+            resolveAt: 0,
+            claimedAt: 0,
+            arrivedAt: 0,
+            deadline: 0,
+            x: mx,
+            z: mz,
+            place: entry.place || ''
+          };
           state.team.threads.set(threadId, thread);
           if (sender) setAgentCoord(sender, { threadId, task: entry.text, role: 'lead', peerId: entry.targetAgentId, status: 'assigned' });
           if (target) setAgentCoord(target, { threadId, task: entry.text, role: 'assignee', peerId: entry.agentId, status: 'assigned' });
           if (sender && !sender.isPlayer) rememberCoordMemory(sender, `Delegated: ${entry.text}`, 1);
+          ensureMissionMarker(thread);
         } else if (entry.kind === 'claim' && threadId) {
+          if (thread && thread.status === 'done') {
+            if (isTeamPanelVisible()) renderTeamPanel();
+            return;
+          }
           if (!thread) {
-            thread = { id: threadId, leadId: entry.targetAgentId, peerId: entry.agentId, task: entry.text, status: 'active', createdAt: now, lastAt: now, resolveAt: now + COORD_RESOLVE_MS };
+            thread = {
+              id: threadId,
+              leadId: entry.targetAgentId,
+              peerId: entry.agentId,
+              task: entry.text,
+              status: 'active',
+              createdAt: now,
+              lastAt: now,
+              resolveAt: 0,
+              claimedAt: now,
+              arrivedAt: 0,
+              deadline: 0,
+              x: mx,
+              z: mz,
+              place: entry.place || ''
+            };
             state.team.threads.set(threadId, thread);
           } else {
-            thread.status = 'active';
+            if (!thread.arrivedAt) thread.status = 'active';
             thread.lastAt = now;
-            thread.resolveAt = now + COORD_RESOLVE_MS;
             if (!thread.peerId) thread.peerId = entry.agentId;
             if (!thread.leadId) thread.leadId = entry.targetAgentId;
+            if (!Number.isFinite(thread.x) && mx !== null) thread.x = mx;
+            if (!Number.isFinite(thread.z) && mz !== null) thread.z = mz;
+            if (!thread.place && entry.place) thread.place = entry.place;
           }
-          if (sender) setAgentCoord(sender, { threadId, task: thread.task, role: 'assignee', peerId: entry.targetAgentId || thread.leadId, status: 'claimed', claimPosted: true });
-          if (target) setAgentCoord(target, { threadId, task: thread.task, role: 'lead', peerId: entry.agentId, status: 'working' });
-          if (sender && !sender.isPlayer) {
+          thread.claimedAt = thread.claimedAt || now;
+          const hasSite = Number.isFinite(thread.x) && Number.isFinite(thread.z);
+          const onsiteNow = !!thread.arrivedAt;
+          if (hasSite) {
+            // Travel tasks complete when the assignee reaches the site, so no
+            // completion countdown starts until arrival.
+            if (!onsiteNow) thread.resolveAt = 0;
+            if (!thread.deadline) {
+              const dist = sender ? Math.hypot(thread.x - sender.x, thread.z - sender.z) : 40;
+              const speed = Math.max(1.5, (sender?.speed || 4.2) * (state.agentSpeedMult || 1));
+              thread.deadline = now + Math.max(30000, Math.min(180000, (dist / speed) * 2200 + 15000));
+            }
+          } else if (!thread.resolveAt) {
+            thread.resolveAt = now + COORD_RESOLVE_MS;
+          }
+          if (sender) {
+            setAgentCoord(sender, {
+              threadId,
+              task: thread.task,
+              role: 'assignee',
+              peerId: entry.targetAgentId || thread.leadId,
+              status: onsiteNow ? 'working' : 'claimed',
+              claimPosted: true,
+              phase: onsiteNow ? 'onsite' : (hasSite ? 'travel' : '')
+            });
+            // Step away from a desk or a chat so the assignee can walk the site.
+            if (!onsiteNow) prepareAgentForMission(sender);
+          }
+          if (target) setAgentCoord(target, { threadId, task: thread.task, role: 'lead', peerId: entry.agentId, status: 'delegated' });
+          ensureMissionMarker(thread);
+          if (sender && !sender.isPlayer && !onsiteNow) {
             rememberCoordMemory(sender, `Accepted the task: ${thread.task}`, 2);
-            showThought(sender, `On it: ${thread.task}`, 'normal');
+            showThought(sender, hasSite ? `On my way: ${thread.task}` : `On it: ${thread.task}`, 'normal');
           }
         } else if (entry.kind === 'progress' && threadId) {
-          if (thread) {
+          if (thread && thread.status !== 'done') {
             thread.status = 'active';
             thread.lastAt = now;
-            if (!thread.resolveAt) thread.resolveAt = now + COORD_RESOLVE_MS;
+            if (!Number.isFinite(thread.x) && mx !== null) thread.x = mx;
+            if (!Number.isFinite(thread.z) && mz !== null) thread.z = mz;
+            if (!thread.place && entry.place) thread.place = entry.place;
+            if (entry.phase === 'onsite') {
+              thread.arrivedAt = thread.arrivedAt || now;
+              thread.resolveAt = thread.resolveAt || now + COORD_ONSITE_MS;
+              ensureMissionMarker(thread);
+            } else if (!thread.resolveAt && !(Number.isFinite(thread.x) && Number.isFinite(thread.z))) {
+              thread.resolveAt = now + COORD_RESOLVE_MS;
+            }
+            if (sender) setAgentCoord(sender, { threadId, status: 'working' });
+            if (target) setAgentCoord(target, { threadId, status: 'delegated' });
           }
-          if (sender) setAgentCoord(sender, { threadId, status: 'working' });
-          if (target) setAgentCoord(target, { threadId, status: 'working' });
         } else if (entry.kind === 'done' && threadId) {
+          const wasDone = thread?.status === 'done';
           if (thread) { thread.status = 'done'; thread.lastAt = now; thread.result = entry.text; }
+          removeMissionMarker(threadId);
           if (sender) setAgentCoord(sender, { threadId, status: 'done' });
           if (target) setAgentCoord(target, { threadId, status: 'done' });
-          if (sender && !sender.isPlayer) rememberCoordMemory(sender, `Finished: ${entry.text}`, 2);
-          if (target && !target.isPlayer && target.id !== sender?.id) rememberCoordMemory(target, `Received a completion report: ${entry.text}`, 1);
+          if (sender && !sender.isPlayer && !wasDone) rememberCoordMemory(sender, `Finished: ${entry.text}`, 2);
+          if (thread && !thread.leadNotified) {
+            thread.leadNotified = true;
+            if (target && !target.isPlayer && target.id !== sender?.id) rememberCoordMemory(target, `Received a completion report: ${entry.text}`, 1);
+          }
         }
 
         if (isTeamPanelVisible()) renderTeamPanel();
@@ -4826,6 +5205,14 @@
           targetAgentId: String(payload.targetAgentId || '').slice(0, 120),
           at: Date.now() / 1000
         };
+        const tx = coordNum(payload.targetX);
+        const tz = coordNum(payload.targetZ);
+        if (tx !== null && tz !== null) {
+          entry.targetX = +tx.toFixed(2);
+          entry.targetZ = +tz.toFixed(2);
+          entry.place = String(payload.place || '').slice(0, 80);
+        }
+        if (payload.phase) entry.phase = String(payload.phase).slice(0, 20);
         try {
           if (state.multiplayerSocket?.connected) {
             state.multiplayerSocket.emit('room-coord', { roomId: state.roomId, ...entry });
@@ -4854,43 +5241,94 @@
           // Only the assignee claims; the lead created the thread and must not
           // claim its own assignment.
           if (agent.coord?.role !== 'assignee') continue;
+          // Wait for the server echo before claiming again, so one assignment
+          // never produces a burst of duplicate claims.
+          if (now - (agent.coord.lastClaimAt || 0) < 6000) continue;
           const thread = state.team.threads.get(agent.coord.threadId);
           if (!thread || thread.status !== 'assigned') continue;
           if (thread.leadId === agent.id) continue;
           if (thread.peerId && thread.peerId !== agent.id) continue;
-          postCoord({ kind: 'claim', threadId: thread.id, agentId: agent.id, targetAgentId: thread.leadId, text: `On it: ${thread.task}` }, agent);
+          setAgentCoord(agent, { lastClaimAt: now });
+          const payload = { kind: 'claim', threadId: thread.id, agentId: agent.id, targetAgentId: thread.leadId, text: `On it: ${thread.task}` };
+          if (Number.isFinite(thread.x) && Number.isFinite(thread.z)) {
+            payload.targetX = thread.x;
+            payload.targetZ = thread.z;
+            payload.place = thread.place || coordPlaceFor(thread.x, thread.z);
+          }
+          postCoord(payload, agent);
         }
       }
 
       function resolveThreads(now) {
         for (const [threadId, thread] of state.team.threads) {
           if (thread.status === 'done') continue;
+          const lead = state.agents.find(agent => agent.id === thread.leadId);
+          const workerId = thread.workerId || thread.peerId || thread.leadId;
+          const worker = state.agents.find(agent => agent.id === workerId);
+          if (!lead && !worker) {
+            // Threads owned by agents that no longer exist (old room replay or
+            // another tab's roster) should not linger forever.
+            if (now - (thread.createdAt || 0) > 45000) {
+              thread.status = 'done';
+              thread.lastAt = now;
+              removeMissionMarker(threadId);
+            }
+            continue;
+          }
           if (thread.status === 'assigned' && now - thread.createdAt > COORD_CLAIM_TIMEOUT_MS) {
-            const lead = state.agents.find(agent => agent.id === thread.leadId);
             if (!lead) continue;
             postCoord({ kind: 'done', threadId, agentId: lead.id, targetAgentId: thread.peerId || '', text: `Cancelled: no one took "${thread.task}"` }, lead);
             thread.status = 'done';
             thread.lastAt = now;
             setAgentCoord(lead, { threadId, status: 'done' });
+            removeMissionMarker(threadId);
             if (thread.peerId) {
               const peer = state.agents.find(agent => agent.id === thread.peerId);
               if (peer) setAgentCoord(peer, { threadId, status: 'done' });
             }
             continue;
           }
+          const hasSite = Number.isFinite(thread.x) && Number.isFinite(thread.z);
+          if (thread.status === 'active' && hasSite && !thread.arrivedAt) {
+            // En route: wait for arrival unless the travel budget runs out.
+            if (thread.deadline && now > thread.deadline) {
+              if (!lead) continue;
+              postCoord({ kind: 'done', threadId, agentId: lead.id, targetAgentId: thread.peerId || '', text: `Stood down: ${thread.task} (assignee never reached the site)` }, lead);
+              thread.status = 'done';
+              thread.lastAt = now;
+              setAgentCoord(lead, { threadId, status: 'done' });
+              if (thread.peerId) {
+                const peer = state.agents.find(agent => agent.id === thread.peerId);
+                if (peer) setAgentCoord(peer, { threadId, status: 'done' });
+              }
+              removeMissionMarker(threadId);
+            }
+            continue;
+          }
           if ((thread.status === 'active' || thread.status === 'working') && thread.resolveAt && now > thread.resolveAt) {
-            const workerId = thread.peerId || thread.leadId;
-            const worker = state.agents.find(agent => agent.id === workerId);
-            const lead = state.agents.find(agent => agent.id === thread.leadId);
             if (!worker) continue;
-            const result = thread.peerId ? `Finished: ${thread.task}` : `Done: ${thread.task}`;
-            postCoord({ kind: 'progress', threadId, agentId: worker.id, targetAgentId: thread.leadId || '', text: 'Almost there.' }, worker);
+            const onSite = !!thread.arrivedAt && hasSite;
+            const result = onSite
+              ? `Finished: ${describeMissionFinding(thread, worker)}`
+              : (thread.peerId ? `Finished: ${thread.task}` : `Done: ${thread.task}`);
+            if (!onSite) {
+              postCoord({ kind: 'progress', threadId, agentId: worker.id, targetAgentId: thread.leadId || '', text: 'Almost there.' }, worker);
+            }
             postCoord({ kind: 'done', threadId, agentId: worker.id, targetAgentId: thread.leadId || '', text: result }, worker);
             thread.status = 'done';
             thread.lastAt = now;
             setAgentCoord(worker, { threadId, status: 'done' });
             if (lead) setAgentCoord(lead, { threadId, status: 'done' });
-            if (worker && !worker.isPlayer) rememberCoordMemory(worker, result, 2);
+            removeMissionMarker(threadId);
+            if (!worker.isPlayer) {
+              rememberCoordMemory(worker, result, 2);
+              if (Number.isFinite(worker.credits)) worker.credits += 20;
+              if (onSite) {
+                addNote('world', `${worker.name} completed a coordinated mission — ${result}`);
+                spawnParticles(thread.x, 1.4, thread.z, 0xfbbf24, 14);
+                showThought(worker, result, 'learning');
+              }
+            }
           }
         }
       }
@@ -4906,12 +5344,14 @@
         claimPendingAssignments(now);
         if (now - state.team.lastAgentAction < COORD_COOLDOWN_MS) return;
         const task = pickCoordTask();
+        const mission = chooseCoordTarget(task);
         const action = decideTeamAction({
           agents: state.agents,
           threads: state.team.threads,
           now,
           lastActionAt: state.team.lastAgentAction,
-          task
+          task,
+          mission
         });
         if (!action) return;
         state.team.lastAgentAction = now;
@@ -4919,11 +5359,13 @@
           const lead = state.agents.find(agent => agent.id === action.leadId);
           const peer = state.agents.find(agent => agent.id === action.peerId);
           if (!lead || !peer) return;
-          postCoord({ kind: 'assign', threadId: action.threadId, agentId: lead.id, targetAgentId: peer.id, text: action.task }, lead);
+          const site = action.mission || mission;
+          postCoord({ kind: 'assign', threadId: action.threadId, agentId: lead.id, targetAgentId: peer.id, text: action.task, targetX: site.x, targetZ: site.z, place: site.place }, lead);
           setAgentCoord(lead, { threadId: action.threadId, task: action.task, role: 'lead', peerId: peer.id, status: 'assigned' });
         } else if (action.type === 'handled') {
           const lead = state.agents.find(agent => agent.id === action.leadId);
           if (!lead) return;
+          const site = action.mission || mission;
           postCoord({ kind: 'team', threadId: action.threadId, agentId: lead.id, text: `Taking this one myself: ${action.task}` }, lead);
           setAgentCoord(lead, { threadId: action.threadId, task: action.task, role: 'lead', peerId: null, status: 'working' });
           state.team.threads.set(action.threadId, {
@@ -4934,7 +5376,12 @@
             status: 'working',
             createdAt: now,
             lastAt: now,
-            resolveAt: now + 25000
+            resolveAt: now + 25000,
+            x: site.x,
+            z: site.z,
+            place: site.place,
+            arrivedAt: 0,
+            deadline: 0
           });
         }
         if (isTeamPanelVisible()) renderTeamPanel();
@@ -4948,9 +5395,9 @@
           if (thread.leadId) activeIds.add(thread.leadId);
           if (thread.peerId) activeIds.add(thread.peerId);
         }
-        const candidates = state.agents.filter(agent => freeAgentForCoord(agent, activeIds));
+        const candidates = coordCandidates(state.agents, activeIds);
         if (!candidates.length) {
-          postCoord({ kind: 'help', text: `Everyone is busy right now. "${text}"` });
+          postCoord({ kind: 'help', text: `Everyone is busy right now (working, recharging or already on a mission). "${text}"` });
           renderTeamPanel();
           return;
         }
@@ -4959,11 +5406,12 @@
         )[0];
         const peers = candidates.filter(agent => agent.id !== lead.id);
         const threadId = coordId();
+        const mission = chooseCoordTarget(text);
         if (peers.length) {
           const peer = peers.slice().sort((a, b) =>
             Math.hypot(a.x - lead.x, a.z - lead.z) - Math.hypot(b.x - lead.x, b.z - lead.z)
           )[0];
-          postCoord({ kind: 'assign', threadId, agentId: lead.id, targetAgentId: peer.id, text }, lead);
+          postCoord({ kind: 'assign', threadId, agentId: lead.id, targetAgentId: peer.id, text, targetX: mission.x, targetZ: mission.z, place: mission.place }, lead);
           setAgentCoord(lead, { threadId, task: text, role: 'lead', peerId: peer.id, status: 'assigned' });
         } else {
           postCoord({ kind: 'team', threadId, agentId: lead.id, text: `Taking this one myself: ${text}` }, lead);
@@ -4976,7 +5424,12 @@
             status: 'working',
             createdAt: now,
             lastAt: now,
-            resolveAt: now + 25000
+            resolveAt: now + 25000,
+            x: mission.x,
+            z: mission.z,
+            place: mission.place,
+            arrivedAt: 0,
+            deadline: 0
           });
         }
         state.team.lastAgentAction = now;
