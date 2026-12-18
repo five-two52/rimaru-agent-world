@@ -4851,8 +4851,13 @@
         if (now < (state.team.coordBlockedUntil || 0)) return;
         for (const agent of state.agents) {
           if (agent.isPlayer || agent.coord?.status !== 'assigned') continue;
+          // Only the assignee claims; the lead created the thread and must not
+          // claim its own assignment.
+          if (agent.coord?.role !== 'assignee') continue;
           const thread = state.team.threads.get(agent.coord.threadId);
           if (!thread || thread.status !== 'assigned') continue;
+          if (thread.leadId === agent.id) continue;
+          if (thread.peerId && thread.peerId !== agent.id) continue;
           postCoord({ kind: 'claim', threadId: thread.id, agentId: agent.id, targetAgentId: thread.leadId, text: `On it: ${thread.task}` }, agent);
         }
       }
