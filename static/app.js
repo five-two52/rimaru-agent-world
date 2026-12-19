@@ -3069,6 +3069,133 @@
         return best;
       }
 
+      // ---- Survival resource competition ----
+      // Food is tied to trees (depletes when eaten, regrows after a while).
+      // Water is tied to sampled river spots (depletes when drunk, regrows).
+      // Agents CLAIM a resource so several don't converge on the same spot;
+      // a claimed spot is skipped by others until the claim expires.
+      function ensureSurvivalResources() {
+        if (state.foodStock) return;
+        state.foodStock = new Map();     // "x,z" -> { food, regrowAt }
+        state.waterSpots = [];           // sampled river points: { x, z, water, regrowAt }
+        state.resourceClaims = new Map(); // "x,z" -> { agentId, until, kind }
+        // Sample water spots along both river lines within the world.
+        const spotStep = 26;
+        for (let z = -state.worldRadius; z <= state.worldRadius; z += spotStep) {
+          if (Math.abs(z) > state.worldRadius) continue;
+          const x = riverXAtZ(z);
+          if (Math.hypot(x, z) > state.worldRadius - 6) continue;
+          state.waterSpots.push({ x, z, water: 100, regrowAt: 0 });
+        }
+        for (let x = -state.worldRadius; x <= state.worldRadius; x += spotStep) {
+          if (Math.abs(x) > state.worldRadius) continue;
+          const z = river2ZAtX(x);
+          if (Math.hypot(x, z) > state.worldRadius - 6) continue;
+          state.waterSpots.push({ x, z, water: 100, regrowAt: 0 });
+        }
+      }
+
+      function foodKey(x, z) { return `${x.toFixed(1)},${z.toFixed(1)}`; }
+      function waterKey(i) { return `w:${i}`; }
+
+      function getFoodStock(x, z) {
+        ensureSurvivalResources();
+        const k = foodKey(x, z);
+        if (!state.foodStock.has(k)) state.foodStock.set(k, { food: 3, regrowAt: 0 });
+        return state.foodStock.get(k);
+      }
+
+      function getWaterSpot(agent, radius) {
+        ensureSurvivalResources();
+        let best = null;
+        let bestDist = Infinity;
+        for (let i = 0; i < state.waterSpots.length; i++) {
+          const s = state.waterSpots[i];
+          const dist = Math.hypot(s.x - agent.x, s.z - agent.z);
+          if (dist < bestDist && dist < radius) { bestDist = dist; best = { spot: s, index: i }; }
+        }
+        return best;
+      }
+
+      function isResourceAvailable(key, agentId, now, kind) {
+        ensureSurvivalResources();
+        const claim = state.resourceClaims.get(key);
+        if (claim && claim.agentId !== agentId && claim.until > now) return false;
+        if (kind === 'food') {
+          const stock = state.foodStock.get(key);
+          if (stock && stock.food <= 0) return false;
+        } else {
+          // water spot availability handled by caller via spot.water
+        }
+        return true;
+      }
+
+      function claimResource(key, agentId, now, kind) {
+        ensureSurvivalResources();
+        const claim = state.resourceClaims.get(key);
+        if (claim && claim.agentId !== agentId && claim.until > now) return false;
+        state.resourceClaims.set(key, { agentId, until: now + 8000, kind });
+        return true;
+      }
+
+      function releaseResource(key) { state.resourceClaims.delete(key); }
+
+      function consumeFood(x, z, now) {
+        ensureSurvivalResources();
+        const k = foodKey(x, z);
+        const stock = getFoodStock(x, z);
+        stock.food = Math.max(0, stock.food - 1);
+        if (stock.food <= 0) stock.regrowAt = now + 45000;
+        return stock.food > 0;
+      }
+
+      function consumeWater(index, now) {
+        ensureSurvivalResources();
+        const s = state.waterSpots[index];
+        if (!s) return false;
+        s.water = Math.max(0, s.water - 35);
+        if (s.water <= 0) s.regrowAt = now + 45000;
+        return s.water > 0;
+      }
+
+      // Find the nearest food tree that is not depleted and not claimed by another agent.
+      function nearestAvailableFood(agent, now, radius = 220) {
+        ensureSurvivalResources();
+        let best = null;
+        let bestDist = Infinity;
+        for (const tree of state.trees) {
+          const dx = tree.position.x - agent.x;
+          const dz = tree.position.z - agent.z;
+          const dist = Math.hypot(dx, dz);
+          if (dist >= bestDist || dist > radius) continue;
+          const k = foodKey(tree.position.x, tree.position.z);
+          const stock = state.foodStock.get(k);
+          if (stock && stock.food <= 0 && now < (stock.regrowAt || 0)) continue;
+          if (!isResourceAvailable(k, agent.id, now, 'food')) continue;
+          bestDist = dist;
+          best = { x: tree.position.x, z: tree.position.z, dist, key: k };
+        }
+        return best;
+      }
+
+      // Find the nearest water spot that still has water and isn't claimed.
+      function nearestAvailableWater(agent, now, radius = 220) {
+        ensureSurvivalResources();
+        let best = null;
+        let bestDist = Infinity;
+        for (let i = 0; i < state.waterSpots.length; i++) {
+          const s = state.waterSpots[i];
+          if (s.water <= 0 && now < (s.regrowAt || 0)) continue;
+          const dist = Math.hypot(s.x - agent.x, s.z - agent.z);
+          if (dist >= bestDist || dist > radius) continue;
+          const k = waterKey(i);
+          if (!isResourceAvailable(k, agent.id, now, 'water')) continue;
+          bestDist = dist;
+          best = { x: s.x, z: s.z, dist, key: k, index: i };
+        }
+        return best;
+      }
+
       // Agents starve/thirst out when their needs hit zero. Remove them from the
       // world, log it, and notify the team so the loss is visible.
       function killStarvingAgent(agent, reason) {
@@ -4002,36 +4129,46 @@
 
             const survivalGoal = ag.hunger < 18 ? 'FIND_FOOD' : (ag.thirst < 18 ? 'FIND_WATER' : null);
             if (survivalGoal) {
-              const sensesNow = senseEnvironment(ag);
+              const nowMs = Date.now();
               if (ag.mind.state !== survivalGoal) {
                 ag.mind.state = survivalGoal;
                 ag.mind.goal = survivalGoal;
-                const res = survivalGoal === 'FIND_FOOD' ? sensesNow.nearestFood : sensesNow.nearestWater;
-                if (res) { ag.targetX = res.x; ag.targetZ = res.z; refreshAgentPath(ag); }
-                showThought(ag, survivalGoal === 'FIND_FOOD' ? 'Hungry — hunting for food!' : 'Thirsty — scouting for water!', 'normal');
               }
-              const res = survivalGoal === 'FIND_FOOD' ? sensesNow.nearestFood : sensesNow.nearestWater;
+              // Pick the nearest resource that isn't depleted or claimed by another agent,
+              // then claim it so rivals target a different spot.
+              const wantFood = survivalGoal === 'FIND_FOOD';
+              const res = wantFood ? nearestAvailableFood(ag, nowMs) : nearestAvailableWater(ag, nowMs);
               if (res) {
-                ag.targetX = res.x;
-                ag.targetZ = res.z;
-                const dist = Math.hypot(res.x - ag.x, res.z - ag.z);
-                // Consume the resource when close enough.
-                if (dist < 1.8) {
-                  if (survivalGoal === 'FIND_FOOD') {
-                    ag.hunger = Math.min(100, ag.hunger + 42);
-                    showThought(ag, `Ate a meal — hunger restored to ${Math.round(ag.hunger)}%.`, 'learning');
-                    addNote('world', `${ag.name} foraged and ate. (hunger ${Math.round(ag.hunger)}%)`);
+                const claimed = claimResource(res.key, ag.id, nowMs, wantFood ? 'food' : 'water');
+                if (claimed || (state.resourceClaims.get(res.key)?.agentId === ag.id)) {
+                  ag.targetX = res.x;
+                  ag.targetZ = res.z;
+                  const dist = Math.hypot(res.x - ag.x, res.z - ag.z);
+                  if (dist < 1.8) {
+                    // Consume: deplete the resource (it regrows after a delay).
+                    if (wantFood) consumeFood(res.x, res.z, nowMs);
+                    else consumeWater(res.index, nowMs);
+                    if (wantFood) ag.hunger = Math.min(100, ag.hunger + 42);
+                    else ag.thirst = Math.min(100, ag.thirst + 42);
+                    releaseResource(res.key);
+                    showThought(ag, wantFood
+                      ? `Ate a meal — hunger restored to ${Math.round(ag.hunger)}%.`
+                      : `Drank from the river — thirst restored to ${Math.round(ag.thirst)}%.`, 'learning');
+                    addNote('world', `${ag.name} ${wantFood ? 'foraged and ate' : 'drank'} (hunger ${Math.round(ag.hunger)}%, thirst ${Math.round(ag.thirst)}%).`);
+                    ag.mind.state = 'EXPLORING';
+                    ag.mind.goal = 'EXPLORE';
+                    pickNewTarget(ag);
                   } else {
-                    ag.thirst = Math.min(100, ag.thirst + 42);
-                    showThought(ag, `Drank from the river — thirst restored to ${Math.round(ag.thirst)}%.`, 'learning');
-                    addNote('world', `${ag.name} drank from the river. (thirst ${Math.round(ag.thirst)}%)`);
+                    steerAndMoveForward(ag, Math.atan2(res.z - ag.z, res.x - ag.x), ag.speed * state.agentSpeedMult, dt, true, dist);
                   }
-                  // Re-target the next resource and settle back to normal behavior.
-                  ag.mind.state = 'EXPLORING';
-                  ag.mind.goal = 'EXPLORE';
-                  pickNewTarget(ag);
                 } else {
-                  steerAndMoveForward(ag, Math.atan2(res.z - ag.z, res.x - ag.x), ag.speed * state.agentSpeedMult, dt, true, dist);
+                  // Claim lost to a rival — re-target the next available resource.
+                  const alt = wantFood ? nearestAvailableFood(ag, nowMs) : nearestAvailableWater(ag, nowMs);
+                  if (alt && alt.key !== res.key) {
+                    ag.targetX = alt.x;
+                    ag.targetZ = alt.z;
+                    refreshAgentPath(ag);
+                  }
                 }
               }
             } else if (ag.mind.state === 'FIND_FOOD' || ag.mind.state === 'FIND_WATER') {
@@ -7820,8 +7957,9 @@
         window.__rimaruSurvival = {
           agents: () => state.agents.filter(a => !a.isPlayer).map(a => ({
             id: a.id, name: a.name, hunger: Math.round(a.hunger ?? 70), thirst: Math.round(a.thirst ?? 70),
-            state: a.mind.state
+            state: a.mind.state, tx: Math.round(a.targetX), tz: Math.round(a.targetZ)
           })),
+          claims: () => Array.from(state.resourceClaims || new Map()).map(([k, v]) => ({ key: k, agentId: v.agentId })),
           setNeeds: (id, hunger, thirst) => {
             const ag = state.agents.find(a => a.id === id && !a.isPlayer);
             if (ag) { ag.hunger = hunger; ag.thirst = thirst; return true; }
