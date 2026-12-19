@@ -1539,6 +1539,9 @@
           lastProgressZ: startZ,
           walkPhase: Math.random() * Math.PI * 2,
           energy: 75 + Math.random() * 25,
+          hunger: 55 + Math.random() * 30,
+          thirst: 55 + Math.random() * 30,
+          foodClaimedUntil: 0,
           credits: 20,
           skills: [startSkill.name],
           skillLevels: { [startSkill.name]: 1 },
@@ -3020,6 +3023,72 @@
       // ==========================================
       // 12. SIMULATION LOOP
       // ==========================================
+      // Survival helpers: find the nearest tree (food) and nearest point on the
+      // river system (water). Agents compete for these limited resources.
+      function nearestFood(agent, radius = 220) {
+        let best = null;
+        let bestDist = Infinity;
+        for (const tree of state.trees) {
+          const dx = tree.position.x - agent.x;
+          const dz = tree.position.z - agent.z;
+          const dist = Math.hypot(dx, dz);
+          if (dist < bestDist && dist < radius) {
+            bestDist = dist;
+            best = tree;
+          }
+        }
+        return best ? { x: best.position.x, z: best.position.z, dist: bestDist } : null;
+      }
+
+      function nearestWater(agent, radius = 220) {
+        // Sample the main river and the tributary near the agent to find the
+        // closest water point. The river curves, so we look along each line.
+        let best = null;
+        let bestDist = Infinity;
+        const step = 4;
+        for (let dz = -radius; dz <= radius; dz += step) {
+          const z = agent.z + dz;
+          if (Math.abs(z) > state.worldRadius) continue;
+          const x = riverXAtZ(z);
+          const dist = Math.hypot(x - agent.x, z - agent.z);
+          if (dist < bestDist && dist < radius) {
+            bestDist = dist;
+            best = { x, z, dist };
+          }
+        }
+        for (let dx = -radius; dx <= radius; dx += step) {
+          const x = agent.x + dx;
+          if (Math.abs(x) > state.worldRadius) continue;
+          const z = river2ZAtX(x);
+          const dist = Math.hypot(x - agent.x, z - agent.z);
+          if (dist < bestDist && dist < radius) {
+            bestDist = dist;
+            best = { x, z, dist };
+          }
+        }
+        return best;
+      }
+
+      // Agents starve/thirst out when their needs hit zero. Remove them from the
+      // world, log it, and notify the team so the loss is visible.
+      function killStarvingAgent(agent, reason) {
+        const idx = state.agents.indexOf(agent);
+        if (idx < 0) return;
+        state.agents.splice(idx, 1);
+        addNote('world', `${agent.name} (${agent.role.name}) ${reason} and was lost from the world.`);
+        showThought(agent, reason, 'bad');
+        postCoord({
+          kind: 'help',
+          agentId: agent.id,
+          text: `${agent.name} has ${reason} and was lost.`
+        }, agent);
+        if (state.followedAgentId === agent.id) {
+          const remaining = state.agents.filter(a => !a.isPlayer);
+          state.followedAgentId = remaining[0]?.id || null;
+        }
+        renderAgentsList();
+      }
+
       function senseEnvironment(agent) {
         const nearbyAgents = state.agents.filter(other =>
           other.id !== agent.id && Math.hypot(other.x - agent.x, other.z - agent.z) < 14
@@ -3053,7 +3122,9 @@
           darknessPenalty,
           timePressure: weatherPenalty + darknessPenalty,
           energyRisk: 100 - agent.energy,
-          socialNeed: 100 - (agent.mind.social || 50)
+          socialNeed: 100 - (agent.mind.social || 50),
+          nearestFood: nearestFood(agent),
+          nearestWater: nearestWater(agent)
         };
       }
 
@@ -3069,6 +3140,10 @@
           agent.commonSense.lastSafePosition = { x: agent.x, z: agent.z };
           return 'RECHARGE';
         }
+
+        // Survival pressure: starving/thirsty agents must seek food or water.
+        if (agent.hunger < 18) return 'FIND_FOOD';
+        if (agent.thirst < 18) return 'FIND_WATER';
 
         if (workingState) {
           const forced = agent.forcedWorkUntil && Date.now() < agent.forcedWorkUntil;
@@ -3826,6 +3901,8 @@
                   personality: ag.personality,
                   state: {
                     energy: Math.round(ag.energy),
+                    hunger: Math.round(ag.hunger ?? 70),
+                    thirst: Math.round(ag.thirst ?? 70),
                     curiosity: Math.round(ag.mind.curiosity),
                     social: Math.round(ag.mind.social),
                     confidence: Math.round(ag.mind.confidence),
@@ -3915,6 +3992,53 @@
             if (ag.mind.buildCooldown <= 0 && state.agents.length < 40 && ag.distanceTraveled > 45) {
               ag.mind.buildCooldown = (35 + Math.random() * 25) / (ag.role ? ag.role.buildMult : 1);
               spawnAgent(`${ag.name} (${ag.role ? ag.role.name : 'Bot'})`, true);
+            }
+
+            // Survival: drive hunger/thirst and make agents seek food/water.
+            ag.hunger = Math.max(0, (ag.hunger ?? 70) - dt * 1.4);
+            ag.thirst = Math.max(0, (ag.thirst ?? 70) - dt * 1.1);
+            if (ag.hunger <= 0) { killStarvingAgent(ag, 'starved'); continue; }
+            if (ag.thirst <= 0) { killStarvingAgent(ag, 'died of thirst'); continue; }
+
+            const survivalGoal = ag.hunger < 18 ? 'FIND_FOOD' : (ag.thirst < 18 ? 'FIND_WATER' : null);
+            if (survivalGoal) {
+              const sensesNow = senseEnvironment(ag);
+              if (ag.mind.state !== survivalGoal) {
+                ag.mind.state = survivalGoal;
+                ag.mind.goal = survivalGoal;
+                const res = survivalGoal === 'FIND_FOOD' ? sensesNow.nearestFood : sensesNow.nearestWater;
+                if (res) { ag.targetX = res.x; ag.targetZ = res.z; refreshAgentPath(ag); }
+                showThought(ag, survivalGoal === 'FIND_FOOD' ? 'Hungry — hunting for food!' : 'Thirsty — scouting for water!', 'normal');
+              }
+              const res = survivalGoal === 'FIND_FOOD' ? sensesNow.nearestFood : sensesNow.nearestWater;
+              if (res) {
+                ag.targetX = res.x;
+                ag.targetZ = res.z;
+                const dist = Math.hypot(res.x - ag.x, res.z - ag.z);
+                // Consume the resource when close enough.
+                if (dist < 1.8) {
+                  if (survivalGoal === 'FIND_FOOD') {
+                    ag.hunger = Math.min(100, ag.hunger + 42);
+                    showThought(ag, `Ate a meal — hunger restored to ${Math.round(ag.hunger)}%.`, 'learning');
+                    addNote('world', `${ag.name} foraged and ate. (hunger ${Math.round(ag.hunger)}%)`);
+                  } else {
+                    ag.thirst = Math.min(100, ag.thirst + 42);
+                    showThought(ag, `Drank from the river — thirst restored to ${Math.round(ag.thirst)}%.`, 'learning');
+                    addNote('world', `${ag.name} drank from the river. (thirst ${Math.round(ag.thirst)}%)`);
+                  }
+                  // Re-target the next resource and settle back to normal behavior.
+                  ag.mind.state = 'EXPLORING';
+                  ag.mind.goal = 'EXPLORE';
+                  pickNewTarget(ag);
+                } else {
+                  steerAndMoveForward(ag, Math.atan2(res.z - ag.z, res.x - ag.x), ag.speed * state.agentSpeedMult, dt, true, dist);
+                }
+              }
+            } else if (ag.mind.state === 'FIND_FOOD' || ag.mind.state === 'FIND_WATER') {
+              // Needs recovered above the threshold — resume normal behavior.
+              ag.mind.state = 'EXPLORING';
+              ag.mind.goal = 'EXPLORE';
+              pickNewTarget(ag);
             }
 
             if (ag.mind.state === 'RECHARGING') {
@@ -4243,6 +4367,22 @@
             <p class="text-[10px] text-slate-400 italic truncate" title="${escapeHtml(ag.selfConcept || '')}">Self: ${escapeHtml(ag.selfConcept || 'A new mind in the shared mesh.')}</p>
             <div class="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden" title="Agent Energy">
               <div class="h-full transition-all duration-300 ${ag.energy < 25 ? 'bg-rose-400' : 'bg-cyan-400'}" style="width:${Math.round(ag.energy)}%"></div>
+            </div>
+            <div class="grid grid-cols-2 gap-1" title="Hunger / Thirst (survival)">
+              <div class="flex items-center gap-1 text-[10px] text-slate-300">
+                <span class="shrink-0">🍎</span>
+                <div class="flex-1 h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                  <div class="h-full transition-all duration-300 ${(ag.hunger ?? 70) < 25 ? 'bg-orange-400' : 'bg-emerald-400'}" style="width:${Math.round(ag.hunger ?? 70)}%"></div>
+                </div>
+                <span class="w-6 text-right font-mono-code">${Math.round(ag.hunger ?? 70)}</span>
+              </div>
+              <div class="flex items-center gap-1 text-[10px] text-slate-300">
+                <span class="shrink-0">💧</span>
+                <div class="flex-1 h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                  <div class="h-full transition-all duration-300 ${(ag.thirst ?? 70) < 25 ? 'bg-sky-400' : 'bg-cyan-300'}" style="width:${Math.round(ag.thirst ?? 70)}%"></div>
+                </div>
+                <span class="w-6 text-right font-mono-code">${Math.round(ag.thirst ?? 70)}</span>
+              </div>
             </div>
             <div class="flex flex-wrap gap-1">
               ${(ag.skills || []).map(s => {
@@ -7546,6 +7686,8 @@
             lastProgressZ: Number(agentData.lastProgressZ) || z,
             walkPhase: Number(agentData.walkPhase) || 0,
             energy: Math.max(0, Math.min(100, Number(agentData.energy) || 100)),
+            hunger: Number.isFinite(agentData.hunger) ? Math.max(0, Math.min(100, agentData.hunger)) : 70,
+            thirst: Number.isFinite(agentData.thirst) ? Math.max(0, Math.min(100, agentData.thirst)) : 70,
             credits: Number(agentData.credits) || 0,
             skills: Array.isArray(agentData.skills) ? agentData.skills.map(skill => String(skill)).slice(0, 30) : [],
             skillLevels: typeof agentData.skillLevels === 'object' && agentData.skillLevels !== null ? agentData.skillLevels : {},
@@ -7673,6 +7815,19 @@
           }
         }
         setTimeout(autoConnectLlm, 1500);
+
+        // Debug probe for survival/tests: exposes agent needs and a way to force them.
+        window.__rimaruSurvival = {
+          agents: () => state.agents.filter(a => !a.isPlayer).map(a => ({
+            id: a.id, name: a.name, hunger: Math.round(a.hunger ?? 70), thirst: Math.round(a.thirst ?? 70),
+            state: a.mind.state
+          })),
+          setNeeds: (id, hunger, thirst) => {
+            const ag = state.agents.find(a => a.id === id && !a.isPlayer);
+            if (ag) { ag.hunger = hunger; ag.thirst = thirst; return true; }
+            return false;
+          }
+        };
 
         requestAnimationFrame(animate);
       });
